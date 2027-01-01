@@ -535,6 +535,8 @@ impl Proxy {
         let now = self.now();
         let mut guard = self.core();
         let core = &mut *guard;
+        // A lane using only fixed limits may never call look().
+        core.forget_the_gone(now);
         let key = core.next_key;
         core.next_key += 1;
         let sure = id.as_ref().is_some_and(|id| id.sure);

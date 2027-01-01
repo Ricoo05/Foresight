@@ -827,3 +827,30 @@ async fn frozen_planner_does_not_fill_the_gate_with_downloads() {
     }
     assert_eq!(codes, vec!["200"; 5]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixed_lane_expires_guessed_retries_even_without_look() {
+    let s = setup(Policy {
+        retry_percent: Some(0),
+        ..Policy::default()
+    })
+    .await;
+    for i in 0..5 {
+        let agent = format!("user-agent: test-browser-{i}\r\n");
+        assert!(
+            raw(&s.address, &get("/fail", &agent))
+                .await
+                .starts_with("HTTP/1.1 500")
+        );
+    }
+    sleep(Duration::from_millis(3300)).await;
+    let mut codes = Vec::new();
+    for i in 0..5 {
+        let agent = format!("user-agent: test-browser-{i}\r\n");
+        let r = raw(&s.address, &get("/fail", &agent)).await;
+        codes.push(r.split_whitespace().nth(1).unwrap().to_string());
+    }
+    assert_eq!(codes, vec!["500"; 5]);
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.arrivals, c.errors, c.refused), (10, 10, 0));
+}
