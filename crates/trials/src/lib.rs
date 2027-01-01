@@ -1,5 +1,6 @@
-//! A simulated "real" system with a controller attached. The controller learns
-//! only from events a proxy could see, never from the true settings.
+//! A simulated service with a controller attached. In unaided trials the
+//! estimator still knows whether abandoned jobs are dropped. Simulation
+//! events distinguish retries from new arrivals without guessing.
 
 use foresight_engine::*;
 use serde::{Deserialize, Serialize};
@@ -192,15 +193,14 @@ pub fn run(
             if let Some(usual) = estimator.ordinary() {
                 controller.set_fixed(Controller::fixed_limits(&usual));
             }
-            if !estimator.ready() {
-                continue;
+            if estimator.ready() {
+                world = Some(estimate.world);
+                let d = controller.step(now, &estimate, &sim.observe(), sim.totals().answered);
+                sim.set_policy(d.policy);
+                changes += u32::from(d.changed);
+                fallback += f64::from(u8::from(d.mode == Mode::Fallback)) / 2.0;
+                decision = Some(d);
             }
-            world = Some(estimate.world);
-            let d = controller.step(now, &estimate, &sim.observe(), sim.totals().answered);
-            sim.set_policy(d.policy);
-            changes += u32::from(d.changed);
-            fallback += f64::from(u8::from(d.mode == Mode::Fallback)) / 2.0;
-            decision = Some(d);
         }
         if protection == Protection::Adaptive {
             let policy = sim.policy();
@@ -242,7 +242,7 @@ pub fn run(
                 Change::Retries(n) => sim.set_client_retries(n, base.retry_chance),
             }
         }
-        if tick == (scenario.seconds - 15) * 2 {
+        if tick == scenario.seconds.saturating_sub(15) * 2 {
             late = sim.totals();
         }
     }

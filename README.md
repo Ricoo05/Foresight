@@ -39,6 +39,12 @@ limit for the situation it is in.
 
 ## Does it work?
 
+These tables describe the runs saved in [results](results/) at
+[`ca738d2`](https://github.com/Ricoo05/Foresight/tree/ca738d2/results).
+They predate the changes to arrival timing, workload scheduling and the planner
+described in [testing](docs/testing.md). Rerun the comparisons before quoting
+the figures for a newer build.
+
 **On real sockets.** The database is made four times slower for 8 seconds, and the
 service is watched for 28. Average of six runs:
 
@@ -67,8 +73,10 @@ Foresight, averaged over two runs:
 | Cold cache | 1 → 35 | 1 → 32 | 45 → 44 |
 | Retry storm | 9 → 28 | 1 → 10 | 33 → 33 |
 
-Every site gets the same visitors. That is too many for the last two even on a calm day,
-when Foresight can only choose which of them to serve.
+Each pair starts with the same visitor schedule. A retry or a request for an
+asset also counts as a request, so the two totals can differ. These percentages
+measure successful requests. They do not measure how many people saw a full
+page. The last two sites are overloaded even on a calm day.
 
 It helps most when a site with room to spare is knocked over and cannot get up. It does
 not help everywhere:
@@ -100,8 +108,9 @@ seeds each. The numbers are the percentage of requests answered.
 "Adaptive limit" is a limit that shrinks on timeouts and grows when full, the
 self-adjusting kind found in common libraries.
 
-"Told nothing" is what `foresight protect` does: it starts without knowing the
-service's speed, size or retry habits, and cannot add replicas.
+"Told nothing" starts without the service's speed, size or retry habits and
+cannot add replicas. The simulation supplies the service's behaviour on client
+disconnects and identifies retries exactly. The live proxy has to infer both.
 
 What the table also shows:
 
