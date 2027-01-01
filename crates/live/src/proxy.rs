@@ -395,8 +395,19 @@ impl Proxy {
     /// Serve visitors until `stop` changes, then finish what is in progress.
     pub async fn serve(self: Arc<Self>, door: Door, stop: watch::Receiver<bool>) {
         let proxy = self.clone();
-        door.serve(move |visit| proxy.clone().handle(visit), stop)
-            .await;
+        // Fixed limits and watchdog fallback must still let long downloads
+        // go when the planner stops taking snapshots. Tie maintenance to
+        // this server's lifetime so shutdown never leaves a task behind.
+        let serve = door.serve(move |visit| proxy.clone().handle(visit), stop);
+        tokio::pin!(serve);
+        loop {
+            tokio::select! {
+                () = &mut serve => break,
+                () = tokio::time::sleep(Duration::from_millis(250)) => {
+                    self.let_streams_go(self.now());
+                }
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         while self.inflight() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;

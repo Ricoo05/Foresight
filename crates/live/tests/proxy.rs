@@ -795,3 +795,35 @@ async fn people_see_a_page_and_programs_see_a_line() {
     assert!(program.contains("text/plain") && !program.contains('<'));
     assert_eq!(s.hits.load(Relaxed), 0);
 }
+
+/// Without a planning pass, fixed limits should still ignore long downloads
+/// and forget old failures. Exercise the same server as the existing tests.
+#[tokio::test(flavor = "multi_thread")]
+async fn frozen_planner_does_not_fill_the_gate_with_downloads() {
+    let w = World {
+        slots_per_replica: 1,
+        service_mean: SECOND,
+        ..world()
+    };
+    let s = setup_for(w, Policy::default()).await;
+    let steering = Steering::start(&s.proxy, Settings::default(), Some(&w), 23);
+    steering.set_fault(Fault::Freeze);
+    until("fallback", || steering.mode().0 == Mode::Fallback).await;
+    assert_eq!(s.proxy.policy().inflight_limit, Some(1));
+    let mut codes = Vec::new();
+    for _ in 0..5 {
+        let mut stream = TcpStream::connect(&s.address).await.unwrap();
+        stream.write_all(&get("/download", "")).await.unwrap();
+        let mut body = Vec::new();
+        while !body.windows(4).any(|w| w == b"data") {
+            assert!(stream.read_buf(&mut body).await.unwrap() > 0);
+        }
+        sleep(Duration::from_millis(950)).await;
+        let reply = raw(&s.address, &get("/", "")).await;
+        codes.push(reply.split_whitespace().nth(1).unwrap().to_string());
+        stream.read_to_end(&mut body).await.unwrap();
+        assert!(body.ends_with(&"data".repeat(10).into_bytes()));
+        settle(&s.proxy).await;
+    }
+    assert_eq!(codes, vec!["200"; 5]);
+}
