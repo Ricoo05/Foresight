@@ -125,14 +125,14 @@ fn vary(estimate: &Estimate, index: usize, count: usize) -> World {
 fn shrink(
     world: &mut World,
     seen: &Observed,
-    policies: &mut [Policy],
+    policy: &mut Policy,
+    scales: bool,
     settings: &Settings,
 ) -> (Observed, f64) {
     let tries = 1.0 + f64::from(world.max_retries) * world.retry_chance;
     let work = seen.inflight.len() as f64
         + world.arrival_rate * tries * settings.horizon as f64 / SECOND as f64 / 10.0;
     let want = (work / settings.max_attempts).ceil().max(1.0) as u32;
-    let scales = policies.iter().any(|p| p.extra_replicas > 0);
     if !scales && seen.extra_ready == 0 && seen.starting.is_empty() && world.replicas > 1 {
         // All replicas share one queue here, so they can count as one large one.
         world.slots_per_replica = world.slots_per_replica.saturating_mul(world.replicas);
@@ -157,9 +157,7 @@ fn shrink(
     world.arrival_rate /= f64::from(factor);
     world.slots_per_replica = fewer as u32;
     world.queue_per_replica /= factor;
-    for policy in policies {
-        policy.inflight_limit = policy.inflight_limit.map(|l| l.div_ceil(factor));
-    }
+    policy.inflight_limit = policy.inflight_limit.map(|l| l.div_ceil(factor));
     let mut inflight = seen.inflight.clone();
     inflight.sort_by_key(|r| std::cmp::Reverse(r.age));
     let small = Observed {
@@ -236,11 +234,14 @@ pub fn explore(
     let jobs: Vec<(usize, usize)> = (0..policies.len())
         .flat_map(|p| (0..worlds).map(move |w| (p, w)))
         .collect();
+    // Give every policy the same sample and units within a world. Merging
+    // replicas for only some actions changes their input and rounding.
+    let scales = policies.iter().any(|p| p.extra_replicas > 0);
     let run = |&(p, w): &(usize, usize)| {
         let mut world = vary(estimate, w, worlds);
-        let mut policy = [policies[p]];
-        let (seen, scale) = shrink(&mut world, seen, &mut policy, settings);
-        let mut sim = Sim::resume(world, policy[0], &seen, seed.wrapping_add(w as u64));
+        let mut policy = policies[p];
+        let (seen, scale) = shrink(&mut world, seen, &mut policy, scales, settings);
+        let mut sim = Sim::resume(world, policy, &seen, seed.wrapping_add(w as u64));
         let open = sim.open();
         sim.advance(settings.horizon);
         judge(&sim, open, scale)

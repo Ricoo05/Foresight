@@ -53,6 +53,53 @@ fn zero_second_change_takes_effect_before_first_arrival() {
 }
 
 #[test]
+fn foresight_predicts_the_same_input_for_unavailable_extra_capacity() {
+    let w = World {
+        arrival_rate: 7200.,
+        replicas: 3,
+        slots_per_replica: 11,
+        boot_time: 30 * SECOND,
+        service_mean: 5 * MILLI,
+        max_retries: 0,
+        ..normal()
+    };
+    let choices = plan::candidates(&w, 0, Policy::default(), 1);
+    let ps = [choices[6], choices[8]];
+    assert_eq!(
+        ps[0],
+        Policy {
+            extra_replicas: 0,
+            ..ps[1]
+        }
+    );
+    let est = Estimate {
+        world: w,
+        service_error: 0.,
+        arrival_error: 0.,
+    };
+    let mut bad = 0;
+    for seed in 77101..77106 {
+        let f = plan::explore(
+            &est,
+            &Observed::default(),
+            &ps,
+            &Settings {
+                horizon: 15 * SECOND,
+                max_attempts: 4000.,
+                ..settings()
+            },
+            seed,
+        );
+        println!(
+            "boot after horizon seed={seed} losses={:?}",
+            f.iter().map(|x| x.unanswered).collect::<Vec<_>>()
+        );
+        bad += usize::from(f[0].unanswered != f[1].unanswered || f[0].path != f[1].path);
+    }
+    assert_eq!(bad, 0);
+}
+
+#[test]
 fn rate_is_not_inflated_by_rounding_each_interarrival() {
     let world = World {
         arrival_rate: 60_000.,
