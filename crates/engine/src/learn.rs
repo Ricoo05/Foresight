@@ -3,7 +3,7 @@
 //! All that can be seen is how many requests are inside and when each one leaves.
 //! If a replica can work on `k` requests at once, requests finish at a rate in
 //! proportion to `min(inside, k)`. So every `k` on a ladder is tried at the same
-//! time: each predicts how many requests the next second will finish, and the ones
+//! time: each predicts how many requests the next half second will finish, and the ones
 //! that keep predicting well are believed.
 
 use crate::sim::{Micros, SECOND};
@@ -16,10 +16,15 @@ const LADDER: [u32; 27] = [
 const STEPS: usize = LADDER.len();
 const SLICE: Micros = SECOND / 4;
 const SLICES: usize = 120;
-/// Old evidence fades by this much each second in which something finished.
-const FADE: f64 = 0.998;
-/// One odd second, such as the start of a slowdown, may not decide the matter.
-const WORST_LOSS: f64 = 4.0;
+/// Slices that are judged together.
+const JUDGED: u64 = 2;
+/// Old evidence fades by this much each half second in which something finished.
+const FADE: f64 = 0.999;
+/// What a size pays when it can only explain half a second by a change in the service,
+/// and how much more it pays the larger that change would have to be. Services do
+/// change, but a small change is likelier than a huge one.
+const CHANGE_LOSS: f64 = 3.0;
+const CHANGE_SCALE: f64 = 2.0;
 /// Sizes this close to the best one are still believable.
 const BELIEVABLE: f64 = 4.0;
 
@@ -62,6 +67,9 @@ pub struct Learner {
     /// The last one is being filled.
     slices: VecDeque<Slice>,
     score: [f64; STEPS],
+    /// For each size, recent work and finished requests, for foretelling the
+    /// next half second.
+    recent: [(f64, f64); STEPS],
     /// The most requests inside one replica, slowly forgotten.
     peak: f64,
     step: usize,
@@ -77,6 +85,7 @@ impl Default for Learner {
             done: 0,
             slices: VecDeque::from([Slice::new(0)]),
             score: [0.0; STEPS],
+            recent: [(0.0, 0.0); STEPS],
             peak: 0.0,
             step: 0,
         }
@@ -143,7 +152,7 @@ impl Learner {
                 if self.slices.len() > SLICES + 1 {
                     self.slices.pop_front();
                 }
-                if end.is_multiple_of(SECOND) {
+                if end.is_multiple_of(JUDGED * SLICE) {
                     self.judge();
                 }
             }
@@ -160,22 +169,31 @@ impl Learner {
             .fold((0.0, 0.0), |(w, d), s| (w + s.work[step], d + s.done))
     }
 
-    /// See how well each size foretold the second that just ended.
+    /// See how well each size foretold the half second that just ended.
     fn judge(&mut self) {
-        let largest = STEPS - 1;
-        let (_, before) = self.sum(largest, 4, 12);
-        let (work, _) = self.sum(largest, 0, 4);
-        if before >= 8.0 && work > 0.0 {
+        let (any_work, finished) = self.sum(STEPS - 1, 0, JUDGED as usize);
+        if any_work > 0.0 {
+            let known = self.recent[0].1 >= 8.0;
+            if known {
+                self.score.iter_mut().for_each(|s| *s *= FADE);
+            }
             for step in 0..STEPS {
-                let (past_work, past_done) = self.sum(step, 4, 12);
-                let (work, done) = self.sum(step, 0, 4);
+                let (work, _) = self.sum(step, 0, JUDGED as usize);
+                let (past_work, past_done) = self.recent[step];
                 let expected = work * past_done / past_work.max(1e-9);
-                // The square root makes counts of any size equally noisy.
-                let miss = 2.0 * (libm::sqrt(done + 0.375) - libm::sqrt(expected + 0.375));
-                // The expectation comes from a limited past, so it is noisy too.
-                let noise = 1.0 + expected / past_done;
-                self.score[step] =
-                    FADE * self.score[step] - (miss * miss / (2.0 * noise)).min(WORST_LOSS);
+                // The square root makes counts of any size equally noisy. The
+                // expectation comes from a limited past, so it is noisy too.
+                let miss = 2.0 * (libm::sqrt(finished + 0.375) - libm::sqrt(expected + 0.375));
+                let noise = 1.0 + expected / past_done.max(1.0);
+                let usual = miss * miss / (2.0 * noise);
+                let ratio = libm::log((finished + 1.0) / (expected + 1.0)).abs();
+                let change = CHANGE_LOSS + CHANGE_SCALE * ratio;
+                if known {
+                    self.score[step] -= usual.min(change);
+                }
+                // After a change, only the newest half second says anything.
+                let keep = if known && usual > change { 0.0 } else { 0.85 };
+                self.recent[step] = (past_work * keep + work, past_done * keep + finished);
             }
         }
         self.peak = f64::max(
@@ -185,16 +203,21 @@ impl Learner {
         self.step = self.best();
     }
 
-    /// The largest believable size, but not far beyond what has been tried.
+    /// Until the service has been seen to struggle, every large size explains what
+    /// happened equally well. Then assume that it can do twice what it has done.
+    /// Once the large sizes have been ruled out, take the likeliest.
     fn best(&self) -> usize {
         let top = self.score.iter().copied().fold(f64::MIN, f64::max);
         let tried = LADDER
             .iter()
             .position(|&k| f64::from(k) >= 2.0 * self.peak)
             .unwrap_or(STEPS - 1);
-        (0..=tried)
+        if self.score[tried] >= top - BELIEVABLE {
+            return tried;
+        }
+        (0..tried)
             .rev()
-            .find(|&s| self.score[s] >= top - BELIEVABLE)
+            .max_by(|&a, &b| self.score[a].total_cmp(&self.score[b]))
             .unwrap_or(tried)
     }
 

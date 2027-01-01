@@ -55,6 +55,17 @@ fn random_case(seed: u64) -> Scenario {
 
 #[test]
 fn random_systems_always_recover() {
+    compare(Protection::Foresight, 0, 0.05);
+}
+
+/// Told nothing, it needs some ordinary time to learn what ordinary is, and it may
+/// do a little worse than limits made by someone who knew the service.
+#[test]
+fn random_systems_recover_even_when_nobody_describes_them() {
+    compare(Protection::Unaided, 30, 0.10);
+}
+
+fn compare(protection: Protection, quiet: u64, allowance: f64) {
     let cases: u64 = std::env::var("LOOPS").map_or(60, |v| v.parse().unwrap());
     let next = AtomicU64::new(0);
     let workers =
@@ -69,9 +80,11 @@ fn random_systems_always_recover() {
                         if seed >= cases {
                             return mine;
                         }
-                        let s = random_case(seed);
+                        let mut s = random_case(seed);
+                        s.seconds += quiet;
+                        s.script.iter_mut().for_each(|c| c.0 += quiet);
                         let share = |x: Score| x.answered as f64 / x.arrivals.max(1) as f64;
-                        let ours = run(&s, Protection::Foresight, seed, QUICK, None);
+                        let ours = run(&s, protection, seed, QUICK, None);
                         let fixed = run(&s, Protection::Fixed, seed, QUICK, None);
                         mine.push((seed, share(ours), share(fixed), ours.final_share, s));
                     }
@@ -85,13 +98,13 @@ fn random_systems_always_recover() {
     });
     let n = rows.len() as f64;
     println!(
-        "Foresight {:.4}, fixed limits {:.4}",
+        "{protection:?} {:.4}, fixed limits {:.4}",
         rows.iter().map(|r| r.1).sum::<f64>() / n,
         rows.iter().map(|r| r.2).sum::<f64>() / n
     );
     let mut bad = 0;
     for (seed, ours, fixed, end, s) in &rows {
-        if *end < 0.95 || ours + 0.05 < *fixed {
+        if *end < 0.95 || ours + allowance < *fixed {
             bad += 1;
             println!(
                 "seed {seed}: ours {ours:.3} fixed {fixed:.3} at end {end:.3} {:?} {:?}",

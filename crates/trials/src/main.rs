@@ -40,6 +40,19 @@ fn main() {
                 .flat_map(move |&p| (1..=seeds).map(move |seed| (s, p, seed)))
         })
         .collect();
+    // WHO=unaided limits it to protections whose names contain a word.
+    let who = std::env::var("WHO").unwrap_or_default().to_lowercase();
+    let protections: Vec<Protection> = PROTECTIONS
+        .into_iter()
+        .filter(|p| {
+            who.split(',')
+                .any(|w| format!("{p:?}").to_lowercase().contains(w))
+        })
+        .collect();
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .filter(|j: &(usize, Protection, u64)| protections.contains(&j.1))
+        .collect();
     let (next, started) = (AtomicUsize::new(0), Instant::now());
     let workers =
         std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1));
@@ -69,7 +82,7 @@ fn main() {
         "scenario", "protection", "answered %", "at end %", "extra s", "changes", "fallback"
     );
     for (s, scenario) in scenarios.iter().enumerate() {
-        for &p in &PROTECTIONS {
+        for &p in &protections {
             let group: Vec<Score> = jobs
                 .iter()
                 .zip(&scores)
