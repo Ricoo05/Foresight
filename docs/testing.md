@@ -18,7 +18,7 @@ faults. So the checks below come at the code from different directions.
 | Seven small websites under ten kinds of trouble, with and without Foresight | Harm done to sites it does not suit |
 | The page in Chromium, Firefox and WebKit, at four widths, by day and night, with an accessibility audit | Broken controls, layout and contrast |
 | 48 small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
-| A soak that pulls every control at random and then expects a return to normal | Leaks of memory, files and state |
+| A soak that checks all three lanes before and after random changes | An unhealthy start, failure to recover, leaks of memory or files |
 
 ## Running them
 
@@ -33,6 +33,28 @@ cd web && npm ci && npm test && npx playwright install && npm run e2e
 ```
 
 `CASES` and `LOOPS` ask for more random systems than the quick default.
+
+The soak resets the demo and waits 13 seconds at each end. In every lane
+more than 97% of arrivals must have an answer and fewer than 60 requests
+may still be inside. It uses raw counts for the decision and prints them
+alongside the percentages. If the first check fails, the script reports an
+unhealthy start and stops before changing any controls.
+
+## Rechecking the simulations
+
+Run `cargo test --release -p foresight-trials --test math_review` for
+independent checks on the workload, queue and controller. In older builds
+the trial skipped scripted changes while the learner warmed up, so two
+policies could face different traffic. A change at time zero also missed
+the first half second. The trial now applies changes at interval boundaries
+whether or not the learner can plan. Arrival times retain fractional
+microseconds so rounding does not add load at high rates.
+
+The simulator keeps the age of requests already in flight. For exponential
+service times the remaining work follows a fresh exponential draw. For other
+distributions the start of service within a request's known lifetime is an
+estimate because the proxy cannot see how long it queued. All policies now
+use the same workload scale within a simulated world.
 
 ## Bugs these checks found
 

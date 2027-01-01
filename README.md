@@ -199,7 +199,11 @@ returns once its predictions are right again.
 - In your own service it sets limits and retry budgets. Adding replicas works only
   in the demo, where it controls them.
 - It predicts from current conditions. It cannot foresee a cause that has not begun.
-- Planning uses up to four CPU cores for about 17 ms, twice a second.
+- The planner runs twice a second using up to four workers. The median
+  planning time in the saved demo samples was 17 ms. Timing depends on
+  load and CPU availability.
+- Short queues and services with few workers can lose answers to limits even
+  when an unprotected service would recover. Compare both ways on your workload.
 
 ## How it is built and tested
 
