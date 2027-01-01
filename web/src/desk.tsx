@@ -1,7 +1,7 @@
 // The controls. Every one acts on real processes, in all three services alike.
 
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { send, type Controls, type Fault, type Frame, type Source } from './data'
+import { send, type Controls, type Fault, type DemoFrame, type Source } from './data'
 import { times } from './words'
 
 interface SliderProps {
@@ -91,7 +91,7 @@ function Choice<T extends string | number>({ name, value, options, commit }: { n
   )
 }
 
-export function Desk({ frame, disabled }: { frame: Frame; disabled: boolean }) {
+export function Desk({ frame, disabled }: { frame: DemoFrame; disabled: boolean }) {
   const [problem, setProblem] = useState<string | null>(null)
   const c = frame.controls
   const act = async (path: string, body?: unknown) => {

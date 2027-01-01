@@ -1,16 +1,16 @@
 import { expect, test } from 'vitest'
 import { ceiling, spread } from './chart'
-import { rate, Store, type Frame, type Plan, type Policy } from './data'
-import { ago, decision, health, noteText, policyName, siteName } from './words'
+import { rate, Store, type DemoFrame, type Plan, type Policy } from './data'
+import { ago, decision, duration, health, noteText, percent, policyName, siteName } from './words'
 
 const open: Policy = { retry_percent: null, inflight_limit: null, extra_replicas: 0 }
 const lane = (answered = 0, arrivals = 0, policy = open) => ({ arrivals, tries: 0, answered, failed: 0, waited: 0, refused: 0, wasted: 0, inside: 0, up: 3, extra: 0, starting: [], policy })
-const frame = (t: number, answered = 0, policy = open): Frame => ({
+const frame = (t: number, answered = 0, policy = open): DemoFrame => ({
   t, lanes: [lane(answered, answered), lane(answered), lane(answered, 0, policy)], edits: 0, sites: [], source: 'generated', outage: null, mode: 'steering', reason: null,
   controls: { traffic: 1, slowness: 1, replicas: 3, retries: 3, source: 'generated', planner: 'none' },
 })
 const plan = (collapses_at: number | null, healthy = collapses_at === null ? 1 : 0): Plan => ({
-  number: 1, t: 0, took_ms: 1, active: 0, check: null, world: { arrival_rate: 1, service_mean: 1 },
+  number: 1, t: 0, took_ms: 1, active: 0, check: null, world: { arrival_rate: 1, service_mean: 1, replicas: 3, slots_per_replica: 4 },
   futures: [{ policy: open, path: [[1, 2, 3]], healthy, collapses_at, unanswered: 0, cost: 0 }],
 })
 
@@ -86,4 +86,18 @@ test('scales leave headroom', () => {
 test('small phrases', () => {
   expect([ago(0), ago(5000), ago(90_000), ago(7_200_000)]).toEqual(['now', '5 s ago', '2 min ago', '2 h ago'])
   expect(['en.wikipedia.org', 'wikidata.org', 'xx.wikipedia.org', ''].map(siteName)).toEqual(['English Wikipedia', 'Wikidata', 'xx.wikipedia.org', ''])
+})
+
+test('a real website is described in its own words', () => {
+  const site = (up: number, ready: boolean) => ({ t: 0, lanes: [{ ...lane(), up }], mode: 'steering' as const, reason: null, site: { at: ['http://localhost:3000'], listen: '127.0.0.1:8080', ready } })
+  expect(decision(site(0, true), plan(null)).headline).toBe('Your website cannot be reached')
+  expect(decision(site(0, true), plan(null)).detail).toContain('http://localhost:3000')
+  expect(decision(site(1, false), null).headline).toBe('Learning your website')
+  expect(decision(site(1, true), plan(null)).headline).toBe('No limits needed')
+  expect(decision(site(1, true), plan(3e6)).headline).toBe('Trouble ahead')
+})
+
+test('shares are never rounded up to everything, and times fit their size', () => {
+  expect([percent(9999, 10000), percent(1, 1), percent(0, 0)]).toEqual(['99.9%', '100%', 'none yet'])
+  expect([duration(1500), duration(41_600), duration(1_240_000)]).toEqual(['1.5 ms', '42 ms', '1.2 s'])
 })

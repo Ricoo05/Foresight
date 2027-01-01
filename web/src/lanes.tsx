@@ -2,8 +2,8 @@
 
 import { useRef } from 'preact/hooks'
 import { Scale, font, trace, useCanvas, type Point } from './chart'
-import { rate, type Frame, type LaneState, type Store } from './data'
-import { health, normal } from './words'
+import { rate, type DemoFrame, type LaneState, type Store } from './data'
+import { health, normal, percent } from './words'
 
 const BACK = 60_000
 const shared = new Scale()
@@ -105,7 +105,7 @@ function Lamps({ lane }: { lane: LaneState }) {
   )
 }
 
-export function Lanes({ store, frame }: { store: Store; frame: Frame }) {
+export function Lanes({ store, frame }: { store: Store; frame: DemoFrame }) {
   const end = store.frames.length - 1
   const shown = useRef<(number | null)[]>([])
   return (
@@ -120,7 +120,7 @@ export function Lanes({ store, frame }: { store: Store; frame: Frame }) {
         shown.current[i] = answering
         const state = health(arriving, answering, lane, normal(frame.controls))
         // Counted against everyone who arrived, so trouble shows at once.
-        const share = lane.arrivals > 0 ? `${Math.floor((lane.answered / lane.arrivals) * 1000) / 10}%` : 'none yet'
+        const share = percent(lane.answered, lane.arrivals)
         const summary = `${info.name}: answering ${Math.round(answering ?? 0)} of ${Math.round(arriving ?? 0)} requests a second. ${state.text}`
         return (
           <article class="lane" key={info.name}>

@@ -35,17 +35,31 @@ export interface Controls {
   planner: Fault
 }
 
+/** A moment at a website, or in the demo. The steered lane is always the last. */
 export interface Frame {
   t: number
   lanes: LaneState[]
+  mode: Mode
+  reason: Reason | null
+  site?: SiteState
+}
+
+export interface SiteState {
+  at: string[]
+  listen: string
+  ready: boolean
+}
+
+export interface DemoFrame extends Frame {
   edits: number
   sites: [string, number][]
   source: Source
   controls: Controls
   outage: number | null
-  mode: Mode
-  reason: Reason | null
 }
+
+export const isDemo = (frame: Frame): frame is DemoFrame => frame.site === undefined
+export const steered = (frame: Frame | undefined): number => (frame ? frame.lanes.length - 1 : 0)
 
 export interface Future {
   policy: Policy
@@ -63,7 +77,7 @@ export interface Plan {
   futures: Future[]
   active: number
   check: { predicted: number; measured: number; bad: boolean } | null
-  world: { arrival_rate: number; service_mean: number }
+  world: { arrival_rate: number; service_mean: number; replicas: number; slots_per_replica: number }
 }
 
 export type Note =

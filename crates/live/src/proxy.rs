@@ -34,6 +34,8 @@ const MAX_REMEMBERED: usize = 50_000;
 /// A client that has not come back this long after a failure has given up.
 const GONE_AFTER: Micros = 3 * SECOND;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a name stays marked as belonging to several visitors.
+const SHARED_FOR: Micros = 600 * SECOND;
 /// An answer still being sent after this long is a download or a stream. Its pace
 /// is the visitor's, so it no longer counts as work for the service.
 const STREAMING_AFTER: Micros = SECOND / 2;
@@ -93,6 +95,8 @@ struct Core {
     starting: Vec<Micros>,
     active: HashMap<u64, Active>,
     clients: HashMap<Box<str>, Client_>,
+    /// Guessed names that turned out to belong to several visitors, and when.
+    shared: HashMap<Box<str>, Micros>,
     failures: VecDeque<(Micros, Box<str>, u64)>,
     next_key: u64,
     counters: Counters,
@@ -148,6 +152,7 @@ impl Proxy {
                 starting: Vec::new(),
                 active: HashMap::new(),
                 clients: HashMap::new(),
+                shared: HashMap::new(),
                 failures: VecDeque::new(),
                 next_key: 0,
                 counters: Counters::default(),
@@ -222,6 +227,11 @@ impl Proxy {
 
     pub fn counters(&self) -> Counters {
         self.core().counters
+    }
+
+    /// Whether enough has been seen to plan with.
+    pub fn ready(&self) -> bool {
+        self.core().estimator.ready()
     }
 
     pub fn inflight(&self) -> u32 {
@@ -328,9 +338,9 @@ impl Proxy {
     }
 
     /// Mark replicas up or down by trying to connect to them.
-    pub async fn probe(self: Arc<Self>) {
+    pub async fn probe(self: Arc<Self>, every: Duration, patience: Duration) {
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(every).await;
             let list: Vec<(u32, String)> = self
                 .core()
                 .replicas
@@ -339,10 +349,7 @@ impl Proxy {
                 .collect();
             let checks = list.into_iter().map(|(id, authority)| async move {
                 let attempt = TcpStream::connect(&authority);
-                let up = matches!(
-                    tokio::time::timeout(Duration::from_millis(500), attempt).await,
-                    Ok(Ok(_))
-                );
+                let up = matches!(tokio::time::timeout(patience, attempt).await, Ok(Ok(_)));
                 (id, up)
             });
             for (id, up) in futures_util::future::join_all(checks).await {
@@ -460,12 +467,12 @@ impl Proxy {
         let key = core.next_key;
         core.next_key += 1;
         let sure = id.as_ref().is_some_and(|id| id.sure);
+        let id = id.filter(|id| id.sure || core.is_one_visitor(now, &id.text));
         let id = id.map(|id| id.text);
         let before = id
             .as_ref()
             .and_then(|id| core.clients.get(id).copied())
-            // Two people behind one address may want the same page at once. Only
-            // after a failure is the second request likely to be a second try.
+            // Only after a failure is a second request likely to be a second try.
             .filter(|c| sure || c.failed_at.is_some());
         let attempt = before.map_or(0, |c| c.attempt.saturating_add(1));
         match before {
@@ -632,6 +639,23 @@ impl Proxy {
 }
 
 impl Core {
+    /// Whether a guessed name seems to belong to one visitor. A browser drops its
+    /// first request when it asks again, so two that wait at the same time must come
+    /// from two visitors, such as colleagues behind one address.
+    fn is_one_visitor(&mut self, now: Micros, name: &str) -> bool {
+        if self
+            .clients
+            .get(name)
+            .is_some_and(|c| c.failed_at.is_none())
+        {
+            if self.shared.len() >= MAX_REMEMBERED {
+                self.shared.clear();
+            }
+            self.shared.insert(name.into(), now);
+        }
+        self.shared.get(name).is_none_or(|at| at + SHARED_FOR < now)
+    }
+
     fn client_failed(&mut self, now: Micros, id: Option<&str>, key: u64) {
         let Some(id) = id else { return };
         let Some(client) = self.clients.get_mut(id).filter(|c| c.key == key) else {

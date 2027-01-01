@@ -1,6 +1,7 @@
 //! The control server must obey its own page and nobody else.
 
-use foresight::{api, demo::Demo, feed::Source};
+use foresight::{api, demo::Demo, feed::Source, proxy::Proxy, steer::Steering};
+use foresight_engine::Settings;
 use foresight_engine::draw::{Purpose, uniform};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,4 +208,33 @@ async fn streams_start_with_the_past_and_slow_readers_do_no_harm() {
             .await
             .contains("event: frame")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_of_a_real_website_cannot_change_anything() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = Proxy::learning(1);
+    let steering = Steering::start(&proxy, Settings::default(), None, 1);
+    let site = api::Site {
+        proxy,
+        steering,
+        at: vec!["http://localhost:3000".into()],
+        listen: "127.0.0.1:8080".into(),
+    };
+    tokio::spawn(async move { axum::serve(listener, api::site_router(site, port)).await });
+    let own = format!(
+        "host: 127.0.0.1:{port}\r\ncontent-type: application/json\r\nx-foresight-control: 1\r\n"
+    );
+    for path in ["/api/controls", "/api/slowdown", "/api/reset"] {
+        assert_eq!(post(port, path, &own, "{}").await, 404, "{path}");
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let get = |host: &str| {
+        format!("GET /api/state HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n")
+    };
+    let state = send(port, get(&format!("127.0.0.1:{port}")).as_bytes(), 3000).await;
+    assert!(state.contains("\"ready\":false") && !state.contains("controls"));
+    let other = send(port, get("evil.example").as_bytes(), 3000).await;
+    assert!(other.starts_with("HTTP/1.1 403"), "{other}");
 }

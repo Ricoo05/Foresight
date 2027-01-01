@@ -299,6 +299,20 @@ th button:hover { text-decoration-color: currentColor; }
 th button[aria-pressed='true'] { text-decoration: underline 2px var(--ink); }
 .tag { margin-left: 10px; color: var(--chosen); }
 
+/* A website's facts, where the demo has its controls. */
+.facts { padding-top: 18px; }
+.facts h2 { font-size: 17px; }
+.facts h3 { margin-top: 20px; }
+.facts p { color: var(--soft); margin-top: 4px; }
+.facts dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  margin-top: 10px;
+}
+.facts dt, .facts dd { padding: 7px 0; border-top: 1px solid var(--line); }
+.facts dt { font-weight: 450; color: var(--soft); }
+.facts dd { padding-left: 16px; text-align: right; font-weight: 650; overflow-wrap: anywhere; }
+
 .log p { color: var(--soft); margin-top: 4px; }
 .log ol { list-style: none; padding: 0; margin-top: 10px; }
 .log li {

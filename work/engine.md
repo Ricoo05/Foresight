@@ -16,14 +16,16 @@ before the first release.
 - Refreshes are recognised without request ids, downloads and event streams stop
   counting as work, and people who are turned away see a page that tries again.
 
+- `foresight protect <site>... --listen <address> --port <dashboard port>` over plain
+  HTTP, with a live page for the website. `--port` may be left out or 0.
+- Runs on `edge/testbed` at c2b3150, short slowdown, 60 s, seed 1, answers out of
+  attempts: node-db 49% direct and 83% through Foresight, thread-pool 38% and 76%.
+  Seconds of near silence: 25 and 1, 33 and 3. Recovery: 22 s and 2 s, 29 s and 2 s.
+  One run each on a busy laptop.
+
 ## Doing
 
-- `foresight protect <site>... --listen <address> --port <dashboard port>` over
-  plain HTTP, then over `edge/wire`.
-
-## Next
-
-- A live page for one website, and runs against `edge/testbed`.
+- Finishing tests, the README and the report. Then `edge/wire` under `protect`.
 
 ## Answers and requests
 
@@ -36,3 +38,10 @@ before the first release.
 - `edge` is excluded from the root workspace.
 - Request: keep the door from ending an answer early when `stop` is set. Streams that
   are still open should get a few seconds, then be closed.
+- Found with your test bed: visitors without any identity looked like one person
+  pressing refresh. Fixed. Two requests waiting at once under one guessed identity now
+  mean several people.
+- Request: give most simulated visitors their own `user-agent` or `cookie`, kept for
+  their refreshes, and let some share one address and browser, like an office.
+- Request: a scenario where the slowdown begins within the first 10 seconds, before
+  Foresight has learned anything.
