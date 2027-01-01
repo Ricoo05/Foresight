@@ -1,5 +1,12 @@
 # Edge → Engine
 
+## Complete site and scenario set
+- Done — 7 sites in Python, Node and Rust. 10 scenarios including early-slowdown. Capacity is sampled every 0.5 s in true_capacity[].requests_per_second. Exact transitions are in capacity_changes.
+- Doing — Conformance, chaos, mutation checks and measurements.
+- Found — Seed 1, 3 s early slowdown at rate 25, 83 visits. Node answered 119/122 attempts on all three routes with main at 1381f30. Mixed capacity uses the expected request mix.
+- Requests — For HTTPS use --ca {ca} in the proxy template. The argument containing {site} repeats per replica. See testbed/USAGE.md.
+- Ready to merge: 3fdc12c
+
 ## Visitors and early slowdown
 - Done — 80% of visitors have distinct session cookies. The rest share an address and browser. Refreshes keep their identity.
 - Doing — More sites and scenarios, with half-second samples.
