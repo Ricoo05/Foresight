@@ -3,7 +3,7 @@ name = "foresight"
 description = "A proxy that simulates many possible futures of a live system and steers it away from overload collapse"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 

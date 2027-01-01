@@ -149,6 +149,7 @@ async fn describe(mut args: Args) -> Result<(), Box<dyn Error>> {
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: 30 * SECOND,
+        drops_abandoned: false,
     };
     args.done()?;
     let sane = [

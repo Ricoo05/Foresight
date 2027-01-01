@@ -187,5 +187,7 @@ not a full review.
 
 ## Licence
 
-[MIT](LICENSE). The page uses the Hanken Grotesk typeface, which has its
+All rights reserved. You may read the code and run it unchanged to evaluate it, but
+not reuse, change, redistribute or sell it without permission. The exact terms are in
+[LICENSE](LICENSE). The page uses the Hanken Grotesk typeface, which has its
 [own open licence](crates/live/ui/FONT-LICENSE.txt).

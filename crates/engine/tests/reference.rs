@@ -219,6 +219,11 @@ impl Slow {
                     let (id, number) = (t.id, t.number);
                     self.t.timeouts += 1;
                     self.failed(id, number);
+                    if self.w.drops_abandoned {
+                        self.tries[timer.unwrap().2].place = Place::Nowhere;
+                        self.t.dropped += 1;
+                        self.serve(ready.is_none_or(|r| r != at));
+                    }
                 }
                 2 => self.serve(true),
                 3 => {

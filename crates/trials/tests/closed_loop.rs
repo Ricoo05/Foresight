@@ -33,6 +33,7 @@ fn random_case(seed: u64) -> Scenario {
         retry_chance: r(8, 0.4, 1.0),
         backoff: r(9, 20.0, 300.0) as u64 * MILLI,
         boot_time: r(10, 1.0, 8.0) as u64 * SECOND,
+        drops_abandoned: false,
     };
     let script = match r(11, 0.0, 3.0) as u32 {
         0 => vec![
@@ -55,17 +56,23 @@ fn random_case(seed: u64) -> Scenario {
 
 #[test]
 fn random_systems_always_recover() {
-    compare(Protection::Foresight, 0, 0.05);
+    compare(Protection::Foresight, 0, 0.05, false);
 }
 
 /// Told nothing, it needs some ordinary time to learn what ordinary is, and it may
 /// do a little worse than limits made by someone who knew the service.
 #[test]
 fn random_systems_recover_even_when_nobody_describes_them() {
-    compare(Protection::Unaided, 30, 0.10);
+    compare(Protection::Unaided, 30, 0.10, false);
 }
 
-fn compare(protection: Protection, quiet: u64, allowance: f64) {
+#[test]
+fn systems_that_drop_abandoned_work_always_recover() {
+    compare(Protection::Foresight, 0, 0.05, true);
+    compare(Protection::Unaided, 30, 0.10, true);
+}
+
+fn compare(protection: Protection, quiet: u64, allowance: f64, drops: bool) {
     let cases: u64 = std::env::var("LOOPS").map_or(60, |v| v.parse().unwrap());
     let next = AtomicU64::new(0);
     let workers =
@@ -82,6 +89,7 @@ fn compare(protection: Protection, quiet: u64, allowance: f64) {
                         }
                         let mut s = random_case(seed);
                         s.seconds += quiet;
+                        s.base.drops_abandoned = drops;
                         s.script.iter_mut().for_each(|c| c.0 += quiet);
                         let share = |x: Score| x.answered as f64 / x.arrivals.max(1) as f64;
                         let ours = run(&s, protection, seed, QUICK, None);

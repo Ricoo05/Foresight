@@ -336,6 +336,8 @@ impl Proxy {
             .iter()
             .filter(|r| r.up && r.extra && !r.draining)
             .count() as u8;
+        let drops = core.notices.sure();
+        core.estimator.set_drops_abandoned(drops);
         let estimate = core.estimator.estimate(now, usual);
         let inflight = core.active.values().map(|a| Inflight {
             age: now.saturating_sub(a.since),

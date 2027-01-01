@@ -18,6 +18,7 @@ pub fn normal() -> World {
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: 6 * SECOND,
+        drops_abandoned: false,
     }
 }
 
@@ -159,6 +160,7 @@ pub fn run(
     } else {
         Estimator::new(base)
     };
+    estimator.set_drops_abandoned(base.drops_abandoned);
     let mut controller = Controller::new(settings, fixed, seed ^ 0xabcd);
     let mut script = scenario.script.iter().peekable();
     let (mut extra, mut changes, mut fallback) = (0.0, 0, 0.0);

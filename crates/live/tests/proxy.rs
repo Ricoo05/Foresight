@@ -28,6 +28,7 @@ fn world() -> World {
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: SECOND,
+        drops_abandoned: false,
     }
 }
 

@@ -10,7 +10,7 @@ const frame = (t: number, answered = 0, policy = open): DemoFrame => ({
   controls: { traffic: 1, slowness: 1, replicas: 3, retries: 3, source: 'generated', planner: 'none' },
 })
 const plan = (collapses_at: number | null, healthy = collapses_at === null ? 1 : 0): Plan => ({
-  number: 1, t: 0, took_ms: 1, active: 0, check: null, world: { arrival_rate: 1, service_mean: 1, replicas: 3, slots_per_replica: 4 },
+  number: 1, t: 0, took_ms: 1, active: 0, check: null, world: { arrival_rate: 1, service_mean: 1, replicas: 3, slots_per_replica: 4, drops_abandoned: false },
   futures: [{ policy: open, path: [[1, 2, 3]], healthy, collapses_at, unanswered: 0, cost: 0 }],
 })
 

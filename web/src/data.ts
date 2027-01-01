@@ -77,7 +77,7 @@ export interface Plan {
   futures: Future[]
   active: number
   check: { predicted: number; measured: number; bad: boolean } | null
-  world: { arrival_rate: number; service_mean: number; replicas: number; slots_per_replica: number }
+  world: { arrival_rate: number; service_mean: number; replicas: number; slots_per_replica: number; drops_abandoned: boolean }
 }
 
 export type Note =

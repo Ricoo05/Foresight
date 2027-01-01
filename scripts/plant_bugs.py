@@ -21,6 +21,8 @@ BUGS = [
     ("sim.rs", "while to >= self.bucket_end", "while to > self.bucket_end", "slices close late"),
     ("sim.rs", "sim.queue.push_back(index);\n            }", "sim.queue.push_front(index);\n            }", "resumed queue is reversed"),
     ("sim.rs", "saturating_sub(seen.age)", "saturating_sub(0)", "resumed clients forget how long they waited"),
+    ("sim.rs", "self.totals.dropped += 1;\n        self.leave_backend(index, false);\n        self.fill_slots();", "self.totals.dropped += 1;\n        self.leave_backend(index, false);", "a dropped request leaves its slot empty"),
+    ("sim.rs", "if self.world.drops_abandoned {", "if false {", "a site that drops abandoned work is not believed"),
     ("gate.rs", "inflight >= limit", "inflight > limit", "limit off by one"),
     ("gate.rs", "self.tokens -= 100;", "self.tokens -= 99;", "retry budget leaks"),
     ("gate.rs", "if policy.retry_percent == Some(0) {", "if false {", "zero budget keeps its burst"),

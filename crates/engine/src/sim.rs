@@ -2,9 +2,9 @@
 //!
 //! Clients send requests, wait for a fixed time, give up and try again. The
 //! backend is a first-in first-out queue served by a limited number of slots. It
-//! keeps working on requests whose client has already left, because a real server
-//! usually cannot tell. That wasted work is what makes an overload outlive its
-//! cause.
+//! keeps working on requests whose client has already left, because most real
+//! servers never notice. That wasted work is what makes an overload outlive its
+//! cause. A world can also describe a server that does notice and stops.
 //!
 //! Time is in whole microseconds and equal-time events have a fixed order, so the
 //! same inputs always give the same result.
@@ -49,6 +49,9 @@ pub struct World {
     pub backoff: Micros,
     /// How long a new replica takes to start serving.
     pub boot_time: Micros,
+    /// Whether the backend stops working on a request once its client has left.
+    #[serde(default)]
+    pub drops_abandoned: bool,
 }
 
 impl World {
@@ -109,6 +112,8 @@ pub struct Totals {
     pub wasted: u64,
     /// Admitted requests lost when a replica died.
     pub lost: u64,
+    /// Admitted requests the backend dropped because their client had left.
+    pub dropped: u64,
 }
 
 /// What happened in one slice of time.
@@ -641,8 +646,24 @@ impl Sim {
                 waited: self.world.client_timeout,
             });
             self.client_failed(id, number);
+            if self.world.drops_abandoned {
+                return self.drop_work(index);
+            }
         }
         self.release(index);
+    }
+
+    /// Forget a request whose client has left, and give its place to the next.
+    fn drop_work(&mut self, index: u32) {
+        // Clients leave in the order they came, so it is near the front.
+        if let Some(i) = self.queue.iter().position(|&q| q == index) {
+            self.queue.remove(i);
+        } else {
+            self.serving.retain(|e| e.0.1 != index);
+        }
+        self.totals.dropped += 1;
+        self.leave_backend(index, false);
+        self.fill_slots();
     }
 
     fn client_failed(&mut self, id: u64, number: u8) {

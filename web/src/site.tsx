@@ -41,6 +41,12 @@ export function SiteFacts({ frame, plan }: { frame: Frame; plan: Plan | null }) 
           <dd>about {duration(world.service_mean)}</dd>
           <dt>Works on at once</dt>
           <dd>about {count(world.replicas * world.slots_per_replica)}</dd>
+          {world.drops_abandoned && (
+            <>
+              <dt>When a visitor leaves</dt>
+              <dd>stops their work</dd>
+            </>
+          )}
         </dl>
       ) : (
         <p>Nothing certain yet.</p>

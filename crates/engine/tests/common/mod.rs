@@ -15,6 +15,7 @@ pub fn demo() -> World {
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: 6 * SECOND,
+        drops_abandoned: false,
     }
 }
 
@@ -57,6 +58,7 @@ pub fn random_world(g: &mut Gen) -> World {
         retry_chance: g.pick(&[0.0, 0.5, 1.0]),
         backoff: g.pick(&[0, 1, 100, 1000]) * MILLI,
         boot_time: g.pick(&[0, 500, 6000]) * MILLI,
+        drops_abandoned: g.below(3) == 0,
     }
 }
 

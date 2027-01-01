@@ -1,21 +1,27 @@
-MIT License
+Copyright (c) 2027 Ricoo05. All rights reserved.
 
-Copyright (c) 2027 Ricoo05
+This source code is published so that people can read it and judge the work.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+You may:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+- read the code, and
+- download it and run it, unchanged, on your own computers to evaluate it.
+
+Without written permission from the copyright holder you may not:
+
+- use it, or any substantial part of it, in another product, service or project,
+- change it, or publish or hand out copies of it, changed or unchanged,
+- sell it, or offer it to others as a service, or
+- present it as your own work.
+
+Rights that the law or the terms of the website hosting this code give you, such
+as viewing and forking a public repository there, are not affected. Parts made by
+others, such as the typeface and the libraries it depends on, keep their own
+licences.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

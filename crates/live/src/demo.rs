@@ -48,6 +48,7 @@ pub fn normal_world() -> World {
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: 6 * SECOND,
+        drops_abandoned: false,
     }
 }
 

@@ -70,11 +70,18 @@ impl Estimator {
             retry_chance: 0.5,
             backoff: SECOND,
             boot_time: 30 * SECOND,
+            drops_abandoned: false,
         };
         Self {
             learner: Some(Learner::default()),
             ..Self::new(typical)
         }
+    }
+
+    /// Whether the service stops working on requests whose client has left. It
+    /// takes an experiment to tell, so whoever can run one says so here.
+    pub fn set_drops_abandoned(&mut self, drops: bool) {
+        self.prior.drops_abandoned = drops;
     }
 
     /// A request went in. Returns whether it is likely to be worked on at once.

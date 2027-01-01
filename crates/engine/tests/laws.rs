@@ -16,7 +16,7 @@ fn check_books(sim: &Sim, context: &str) {
         t.admitted + t.refused_by_gate,
         "attempts {context}"
     );
-    let left = t.answered + t.wasted + t.lost + t.refused_by_backend;
+    let left = t.answered + t.wasted + t.lost + t.dropped + t.refused_by_backend;
     assert_eq!(
         t.admitted,
         left + u64::from(sim.inflight()),
@@ -76,6 +76,27 @@ fn nothing_is_lost_or_invented_in_any_world() {
 }
 
 #[test]
+fn a_backend_that_notices_departures_wastes_nothing() {
+    let mut g = Gen(0xd20b);
+    let (mut dropped, mut wasted) = (0, 0);
+    for _ in 0..2_000 {
+        let (mut w, p, seed) = (random_world(&mut g), random_policy(&mut g), g.next());
+        w.drops_abandoned = true;
+        let mut sim = Sim::new(w, p, seed);
+        sim.advance(8 * SECOND);
+        assert_eq!(sim.totals().wasted, 0, "{w:?} {p:?} seed {seed}");
+        assert_eq!(sim.totals().dropped, sim.totals().timeouts);
+        dropped += sim.totals().dropped;
+        w.drops_abandoned = false;
+        let mut sim = Sim::new(w, p, seed);
+        sim.advance(8 * SECOND);
+        assert_eq!(sim.totals().dropped, 0);
+        wasted += sim.totals().wasted;
+    }
+    assert!(dropped > 10_000 && wasted > 10_000, "{dropped} {wasted}");
+}
+
+#[test]
 fn same_seed_same_result_and_stopping_changes_nothing() {
     let mut g = Gen(77);
     for _ in 0..2_000 {
@@ -126,6 +147,7 @@ fn queue(rate: f64, service: Micros, servers: u32, spread: Spread) -> World {
         retry_chance: 0.0,
         backoff: 0,
         boot_time: SECOND,
+        drops_abandoned: false,
     }
 }
 
