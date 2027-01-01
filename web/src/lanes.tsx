@@ -30,7 +30,7 @@ function Strip({ store, lane, label }: { store: Store; lane: number; label: stri
         const v = rate(frames, i, lane, key)
         return v === null ? null : [x(f.t), y(v)]
       })
-    ctx.font = font(11)
+    ctx.font = font(12)
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
     for (const v of [0, max]) {

@@ -50,8 +50,9 @@ export function useCanvas(draw: (pen: Pen) => void) {
       handle = requestAnimationFrame(tick)
       if (!visible || now - last < (still.matches ? 480 : 30)) return
       last = now
-      const ratio = Math.min(devicePixelRatio || 1, 3)
-      const { clientWidth: width, clientHeight: height } = canvas
+      const ratio = Math.min(devicePixelRatio || 1, 4)
+      // Exact sizes, because a canvas that is off by part of a pixel gets stretched and blurs.
+      const { width, height } = canvas.getBoundingClientRect()
       if (width === 0 || height === 0) return
       const [w, h] = [Math.round(width * ratio), Math.round(height * ratio)]
       if (canvas.width !== w || canvas.height !== h) {
@@ -112,7 +113,7 @@ export function trace(ctx: CanvasRenderingContext2D, points: (Point | null)[]) {
   }
 }
 
-export const font = (size: number, bold = false) => `${bold ? '700 ' : ''}${size}px B612, sans-serif`
+export const font = (size: number, bold = false) => `${bold ? 650 : 450} ${size}px 'Hanken Grotesk', sans-serif`
 
 /** Spread labels apart so that none overlap, keeping their order. */
 export function spread(wanted: number[], gap: number, low: number, high: number): number[] {

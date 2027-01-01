@@ -63,7 +63,7 @@ export function Fan({ store, picked, label }: { store: Store; picked: number | n
     const place = (points: (Point | null)[]) => points.map((p) => p && ([p[0], y(p[1])] as Point))
 
     // Scales. One axis, requests a second.
-    ctx.font = font(12)
+    ctx.font = font(13)
     ctx.textBaseline = 'middle'
     ctx.lineWidth = 1
     for (let i = 0; i <= 2; i++) {
@@ -182,7 +182,7 @@ export function Fan({ store, picked, label }: { store: Store; picked: number | n
     ctx.stroke()
     ctx.fillStyle = ink.ink
     ctx.textAlign = 'center'
-    ctx.font = font(12, true)
+    ctx.font = font(13, true)
     ctx.fillText('Now', nowX, height - 7)
 
     if (!small) {
@@ -198,10 +198,10 @@ export function Fan({ store, picked, label }: { store: Store; picked: number | n
         ctx.stroke()
         ctx.textAlign = 'left'
         ctx.fillStyle = l.color
-        ctx.font = font(13, l.bold)
+        ctx.font = font(14, l.bold)
         ctx.fillText(fitText(ctx, l.text, right - 20), edge + 16, at + 4)
         ctx.fillStyle = ink.soft
-        ctx.font = font(12)
+        ctx.font = font(13)
         ctx.fillText(l.note, edge + 16, at + 20)
       })
     }

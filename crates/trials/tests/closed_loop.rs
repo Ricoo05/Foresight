@@ -101,3 +101,14 @@ fn random_systems_always_recover() {
     }
     assert_eq!(bad, 0, "{bad} of {} systems did badly", rows.len());
 }
+
+#[test]
+fn an_outage_does_not_make_it_switch_back_and_forth() {
+    for scenario in scenarios() {
+        for seed in 1..=2 {
+            let score = run(&scenario, Protection::Foresight, seed, QUICK, None);
+            println!("{} {seed}: {} changes", scenario.name, score.policy_changes);
+            assert!(score.policy_changes <= 12, "{}: {score:?}", scenario.name);
+        }
+    }
+}

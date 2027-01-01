@@ -147,14 +147,9 @@ pub fn router(demo: Arc<Demo>, port: u16) -> Router {
             include_bytes!("../ui/icon.svg"),
         ),
         (
-            "/b612-latin-400-normal.woff2",
+            "/hanken-grotesk-latin-wght-normal.woff2",
             "font/woff2",
-            include_bytes!("../ui/b612-latin-400-normal.woff2"),
-        ),
-        (
-            "/b612-latin-700-normal.woff2",
-            "font/woff2",
-            include_bytes!("../ui/b612-latin-700-normal.woff2"),
+            include_bytes!("../ui/hanken-grotesk-latin-wght-normal.woff2"),
         ),
     ];
     let mut router = Router::new()
@@ -376,12 +371,20 @@ impl App {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last: Option<FrameOut> = None;
+        // The controls as last written in the log. A slider on the move is noted once,
+        // when it comes to rest.
+        let mut noted = self.demo.controls();
         let mut planned = 0;
         loop {
             ticker.tick().await;
             let frame = self.frame();
             if let Some(before) = &last {
                 self.compare(before, &frame);
+                if before.controls == frame.controls && noted != frame.controls {
+                    let (t, from, to) = (frame.t, noted, frame.controls);
+                    self.note(&Note::Controls { t, from, to });
+                    noted = to;
+                }
             }
             let text: Arc<str> = serde_json::to_string(&frame).expect("plain data").into();
             {
@@ -415,13 +418,6 @@ impl App {
 
     fn compare(&self, before: &FrameOut, after: &FrameOut) {
         let t = after.t;
-        if before.controls != after.controls {
-            self.note(&Note::Controls {
-                t,
-                from: before.controls,
-                to: after.controls,
-            });
-        }
         if before.source != after.source {
             self.note(&Note::Source {
                 t,

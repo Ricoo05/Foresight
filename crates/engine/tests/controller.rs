@@ -446,3 +446,15 @@ fn fixed_limits_never_shut_everyone_out() {
         );
     }
 }
+
+#[test]
+fn a_new_replica_always_comes_with_limits() {
+    let mut g = Gen(13);
+    for _ in 0..2_000 {
+        let w = random_world(&mut g);
+        for p in candidates(&w, 0, Policy::default(), 1) {
+            let limited = p.retry_percent.is_some() && p.inflight_limit.is_some();
+            assert!(p.extra_replicas == 0 || limited, "{p:?}");
+        }
+    }
+}

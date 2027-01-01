@@ -411,6 +411,15 @@ async fn stopping_finishes_what_was_started() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn losing_the_stop_signal_is_not_a_signal_to_stop() {
+    let s = setup(Policy::default()).await;
+    drop(s.stop);
+    sleep(Duration::from_millis(200)).await;
+    let answer = raw(&s.address, &get("/", "")).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_frozen_planner_never_stops_the_traffic() {
     break_the_planner(Fault::Freeze, Reason::PlannerStopped).await;
 }

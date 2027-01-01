@@ -52,6 +52,57 @@ test('the controls work from the keyboard and show what the server holds', async
   await expect(page.locator('output').first()).toHaveText('1×')
 })
 
+test('every control answers at once, sends while it moves, and ends where it was left', async ({ page, request }) => {
+  const held = async () => (await (await request.get('/api/state')).json()).frame.controls
+  // A slow server, so that anything that waits for it would show.
+  await page.route('**/api/controls', async (route) => {
+    await new Promise((done) => setTimeout(done, 150))
+    await route.continue()
+  })
+  const sent: string[] = []
+  page.on('request', (r) => r.url().endsWith('/api/controls') && sent.push(r.postData() ?? ''))
+
+  for (const [name, key, end, text] of [['Traffic', 'traffic', 4, '4×'], ['Time to make a page', 'slowness', 8, '8×'], ['Retries per reader', 'retries', 6, '6']] as const) {
+    const slider = page.getByLabel(name, { exact: true })
+    const box = (await slider.boundingBox())!
+    const y = box.y + box.height / 2
+    sent.length = 0
+    await page.mouse.move(box.x + box.width / 2, y)
+    await page.mouse.down()
+    // To the far end, back to the start, and to the far end again.
+    for (const x of [1, 0, 1]) for (let i = 1; i <= 8; i++) await page.mouse.move(box.x + box.width * (x ? i / 8 : 1 - i / 8), y)
+    const output = page.locator(`output[for="${await slider.getAttribute('id')}"]`)
+    expect(await output.textContent(), `${name} follows the hand`).toBe(text)
+    await expect.poll(() => sent.length, { message: `${name} is sent before the button is let go` }).toBeGreaterThan(0)
+    await page.mouse.up()
+    await expect.poll(async () => (await held())[key]).toBe(end)
+    expect(sent.length, `${name} does not flood the server`).toBeLessThan(15)
+    await page.waitForTimeout(900)
+    await expect(output).toHaveText(text)
+  }
+  for (const [name, key, value] of [['1', 'replicas', 1], ['2', 'replicas', 2], ['Frozen', 'planner', 'freeze'], ['Working', 'planner', 'none'], ['Generated', 'source', 'generated']] as const) {
+    const radio = page.getByRole('radio', { name, exact: true })
+    await radio.check()
+    // It must not flick back while older news is still arriving.
+    for (let i = 0; i < 8; i++) {
+      expect(await radio.isChecked(), `${name} stays chosen`).toBe(true)
+      await page.waitForTimeout(60)
+    }
+    await expect.poll(async () => (await held())[key]).toBe(value)
+  }
+  await expect(lane(page, 'Foresight')).toContainText('2')
+  const changes = await page.locator('.log li', { hasText: 'Traffic set to' }).count()
+  expect(changes, 'one drag is one line in the log').toBeLessThanOrEqual(2)
+})
+
+test('a refused change goes back and says why', async ({ page }) => {
+  await page.route('**/api/controls', (route) => route.fulfill({ status: 400, body: 'no' }))
+  await page.getByRole('radio', { name: 'Crashing' }).check()
+  await expect(page.locator('.problem')).toContainText('not accepted')
+  await expect(page.getByRole('radio', { name: 'Working' })).toBeChecked()
+  problems = problems.filter((p) => !/400|load/i.test(p))
+})
+
 test('a future can be picked, and the chart explains itself', async ({ page }) => {
   const option = page.getByRole('button', { name: 'No retries' })
   await option.click()

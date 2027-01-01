@@ -140,7 +140,7 @@ impl Demo {
                 starting: Mutex::default(),
                 proxy: proxy.clone(),
             });
-            lane.set_replicas(normal.replicas).await?;
+            lane.set_replicas(|| normal.replicas).await?;
             tokio::spawn(
                 proxy
                     .clone()
@@ -213,6 +213,8 @@ impl Demo {
             return Err("retries must be between 0 and 6");
         }
         let after = {
+            // Held throughout, so that two changes at once cannot end up half applied.
+            let mut outage = lock(&self.outage);
             let mut c = lock(&self.controls);
             c.traffic = change.traffic.unwrap_or(c.traffic);
             c.slowness = change.slowness.unwrap_or(c.slowness);
@@ -220,17 +222,17 @@ impl Demo {
             c.retries = change.retries.unwrap_or(c.retries);
             c.source = change.source.unwrap_or(c.source);
             c.planner = change.planner.unwrap_or(c.planner);
+            if change.slowness.is_some() {
+                *outage = None;
+                *lock(&self.slowness) = c.slowness;
+            }
+            self.feed.want(c.source);
+            self.steering.set_fault(c.planner);
             *c
         };
-        if change.slowness.is_some() {
-            *lock(&self.outage) = None;
-            *lock(&self.slowness) = after.slowness;
-        }
-        self.feed.want(after.source);
-        self.steering.set_fault(after.planner);
         if change.replicas.is_some() {
             for lane in &self.lanes {
-                lane.set_replicas(after.replicas)
+                lane.set_replicas(|| self.controls().replicas)
                     .await
                     .map_err(|_| "could not start a replica")?;
             }
@@ -241,9 +243,12 @@ impl Demo {
     /// Slow the database down for a while, then put it back.
     pub fn slow_down_for(self: &Arc<Self>, seconds: f64, slowness: f64) {
         let end = Instant::now() + Duration::from_secs_f64(seconds);
-        *lock(&self.outage) = Some(end);
-        *lock(&self.slowness) = slowness;
-        lock(&self.controls).slowness = slowness;
+        {
+            let mut outage = lock(&self.outage);
+            *outage = Some(end);
+            *lock(&self.slowness) = slowness;
+            lock(&self.controls).slowness = slowness;
+        }
         let demo = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(end.into()).await;
@@ -259,18 +264,21 @@ impl Demo {
 
     /// Put every control back, restart every replica and start counting afresh.
     pub async fn reset(&self) -> std::io::Result<()> {
-        let source = self.controls().source;
-        *lock(&self.outage) = None;
-        *lock(&self.slowness) = 1.0;
-        *lock(&self.controls) = Self::usual(source);
-        self.steering.set_fault(Fault::None);
+        {
+            let mut outage = lock(&self.outage);
+            let mut c = lock(&self.controls);
+            *outage = None;
+            *lock(&self.slowness) = 1.0;
+            *c = Self::usual(c.source);
+            self.steering.set_fault(Fault::None);
+        }
         for lane in &self.lanes {
             *lock(&lane.tally) = Arc::default();
         }
         self.round.send_modify(|r| *r += 1);
         for lane in &self.lanes {
-            lane.set_replicas(0).await?;
-            lane.set_replicas(normal_world().replicas).await?;
+            lane.set_replicas(|| 0).await?;
+            lane.set_replicas(|| self.controls().replicas).await?;
         }
         Ok(())
     }
@@ -385,8 +393,10 @@ impl Lane {
     }
 
     /// Kill or start the usual replicas. Killing drops whatever they were doing.
-    async fn set_replicas(&self, count: u32) -> std::io::Result<()> {
+    /// Asks for the number only once it is this call's turn, so the newest wins.
+    async fn set_replicas(&self, count: impl Fn() -> u32) -> std::io::Result<()> {
         let mut usual = self.usual.lock().await;
+        let count = count();
         while usual.len() > count as usize {
             if let Some((id, backend)) = usual.pop() {
                 drop(backend);
