@@ -36,3 +36,18 @@ fn learning_does_not_change_the_workload() {
     }
     assert_eq!(mismatches, 0);
 }
+
+#[test]
+fn zero_second_change_takes_effect_before_first_arrival() {
+    let s = Scenario {
+        name: "offline",
+        base: normal(),
+        script: vec![(0, Change::Load(0.))],
+        seconds: 20,
+    };
+    let counts: Vec<_> = (77101..77106)
+        .map(|seed| run(&s, Protection::None, seed, settings(), None).arrivals)
+        .collect();
+    println!("zero load at t=0, arrivals {counts:?}");
+    assert_eq!(counts, vec![0; 5]);
+}

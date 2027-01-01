@@ -168,6 +168,19 @@ pub fn run(
     let mut late = Totals::default();
     for tick in 1..=scenario.seconds * 2 {
         let now = tick * TICK;
+        // Apply changes at the start of the interval, even on the first tick
+        // and while the controller is still gathering evidence.
+        while let Some(&&(_, change)) = script.peek().filter(|s| s.0 <= (tick - 1) / 2) {
+            script.next();
+            match change {
+                Change::Load(x) => sim.set_arrival_rate(base.arrival_rate * x),
+                Change::Slowness(x) => {
+                    sim.set_service_mean((base.service_mean as f64 * x) as Micros)
+                }
+                Change::Replicas(n) => sim.set_replicas(n),
+                Change::Retries(n) => sim.set_client_retries(n, base.retry_chance),
+            }
+        }
         let before = sim.totals();
         sim.advance(now);
         for (at, event) in sim.take_events() {
@@ -230,17 +243,6 @@ pub fn run(
                 decision,
                 world,
             });
-        }
-        while let Some(&&(_, change)) = script.peek().filter(|s| s.0 * SECOND <= now) {
-            script.next();
-            match change {
-                Change::Load(x) => sim.set_arrival_rate(base.arrival_rate * x),
-                Change::Slowness(x) => {
-                    sim.set_service_mean((base.service_mean as f64 * x) as Micros)
-                }
-                Change::Replicas(n) => sim.set_replicas(n),
-                Change::Retries(n) => sim.set_client_retries(n, base.retry_chance),
-            }
         }
         if tick == scenario.seconds.saturating_sub(15) * 2 {
             late = sim.totals();
