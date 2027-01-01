@@ -8,28 +8,25 @@ use foresight_engine::gate::{Gate, Verdict};
 use foresight_engine::{
     Estimate, Estimator, Failure, Inflight, MILLI, Micros, Observed, Policy, SECOND, World,
 };
-use http_body_util::{BodyExt, Either, Full};
-use hyper::body::{Body, Frame, Incoming, SizeHint};
-use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use foresight_wire::{
+    Body, BoxError, Door, SendError, Site, Upstream, UpstreamOptions, Visit, exchange,
+};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body as _, Frame, SizeHint};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::{Request, Response, StatusCode};
 use std::collections::{HashMap, VecDeque};
-use std::convert::Infallible;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 /// Shown to people who are turned away. It tries again by itself, and a little of
 /// the wait is random so that everybody does not return at once.
 const BUSY_PAGE: &str = include_str!("busy.html");
-const MAX_CONNECTIONS: usize = 8_192;
 const MAX_REMEMBERED: usize = 50_000;
 /// A client that has not come back this long after a failure has given up.
 const GONE_AFTER: Micros = 3 * SECOND;
@@ -39,9 +36,6 @@ const SHARED_FOR: Micros = 600 * SECOND;
 /// An answer still being sent after this long is a download or a stream. Its pace
 /// is the visitor's, so it no longer counts as work for the service.
 const STREAMING_AFTER: Micros = SECOND / 2;
-
-pub type Reply = Response<Either<Full<Bytes>, Tracked>>;
-type Upstream = Client<HttpConnector, Incoming>;
 
 /// Running totals, from the proxy's side of the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,7 +55,7 @@ pub struct Counters {
 
 struct Replica {
     id: u32,
-    authority: String,
+    site: Site,
     extra: bool,
     up: bool,
     draining: bool,
@@ -125,25 +119,40 @@ pub struct Look {
 
 struct Ticket {
     key: u64,
-    authority: String,
+    site: Site,
 }
 
 impl Proxy {
     /// For a service whose ordinary day is known.
     pub fn new(normal: World, policy: Policy) -> Arc<Self> {
         let slots = Some(normal.slots_per_replica);
-        Self::with(Estimator::new(normal), slots, policy)
+        let upstream = UpstreamOptions {
+            connect_timeout: Duration::from_secs(1),
+            ..Self::patience()
+        };
+        Self::with(Estimator::new(normal), slots, policy, upstream)
     }
 
     /// For a website nobody has described. It is let be until it has been learned.
-    pub fn learning(replicas: u32) -> Arc<Self> {
-        Self::with(Estimator::learning(replicas), None, Policy::default())
+    pub fn learning(replicas: u32, upstream: UpstreamOptions) -> Arc<Self> {
+        let estimator = Estimator::learning(replicas);
+        Self::with(estimator, None, Policy::default(), upstream)
     }
 
-    fn with(estimator: Estimator, slots_per_replica: Option<u32>, policy: Policy) -> Arc<Self> {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(Duration::from_secs(1)));
+    /// How long to wait for a service.
+    pub fn patience() -> UpstreamOptions {
+        UpstreamOptions {
+            header_timeout: UPSTREAM_TIMEOUT,
+            ..UpstreamOptions::default()
+        }
+    }
+
+    fn with(
+        estimator: Estimator,
+        slots_per_replica: Option<u32>,
+        policy: Policy,
+        upstream: UpstreamOptions,
+    ) -> Arc<Self> {
         Arc::new(Self {
             core: Mutex::new(Core {
                 gate: Gate::new(policy),
@@ -158,13 +167,15 @@ impl Proxy {
                 counters: Counters::default(),
             }),
             started: Instant::now(),
-            upstream: Client::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
-                .pool_idle_timeout(Duration::from_secs(20))
-                .build(connector),
+            upstream: Upstream::new(upstream),
             policy: watch::channel(policy).0,
             slots_per_replica,
         })
+    }
+
+    /// What is wrong with the way to the service, such as a missing certificate file.
+    pub fn fault(&self) -> Option<&str> {
+        self.upstream.fault()
     }
 
     fn core(&self) -> MutexGuard<'_, Core> {
@@ -192,12 +203,12 @@ impl Proxy {
             .send_if_modified(|p| std::mem::replace(p, policy) != policy);
     }
 
-    pub fn add_replica(&self, authority: String, extra: bool) -> u32 {
+    pub fn add_replica(&self, site: Site, extra: bool) -> u32 {
         let mut core = self.core();
         let id = core.replicas.iter().map(|r| r.id + 1).max().unwrap_or(0);
         core.replicas.push(Replica {
             id,
-            authority,
+            site,
             extra,
             up: true,
             draining: false,
@@ -298,40 +309,12 @@ impl Proxy {
         }
     }
 
-    /// Accept connections until `stop` changes, then finish what is in progress.
-    pub async fn serve(self: Arc<Self>, listener: TcpListener, mut stop: watch::Receiver<bool>) {
-        let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
-            let permit = room.clone().acquire_owned().await.expect("never closed");
-            let accepted = tokio::select! {
-                a = listener.accept() => a,
-                () = told_to_stop(&mut stop) => break,
-            };
-            let Ok((stream, from)) = accepted else {
-                // Usually out of file descriptors. Give others time to close.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let proxy = self.clone();
-            let mut stop = stop.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let service = service_fn(move |req| proxy.clone().handle(req, from));
-                let connection = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(30))
-                    .serve_connection(TokioIo::new(stream), service);
-                let mut connection = std::pin::pin!(connection);
-                tokio::select! {
-                    _ = connection.as_mut() => return,
-                    () = told_to_stop(&mut stop) => connection.as_mut().graceful_shutdown(),
-                }
-                let _ = connection.await;
-            });
-        }
-        drop(listener);
-        let deadline = Instant::now() + Duration::from_secs(10);
+    /// Serve visitors until `stop` changes, then finish what is in progress.
+    pub async fn serve(self: Arc<Self>, door: Door, stop: watch::Receiver<bool>) {
+        let proxy = self.clone();
+        door.serve(move |visit| proxy.clone().handle(visit), stop)
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
         while self.inflight() > 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -341,16 +324,19 @@ impl Proxy {
     pub async fn probe(self: Arc<Self>, every: Duration, patience: Duration) {
         loop {
             tokio::time::sleep(every).await;
-            let list: Vec<(u32, String)> = self
+            let list: Vec<(u32, Site)> = self
                 .core()
                 .replicas
                 .iter()
-                .map(|r| (r.id, r.authority.clone()))
+                .map(|r| (r.id, r.site.clone()))
                 .collect();
-            let checks = list.into_iter().map(|(id, authority)| async move {
-                let attempt = TcpStream::connect(&authority);
-                let up = matches!(tokio::time::timeout(patience, attempt).await, Ok(Ok(_)));
-                (id, up)
+            let upstream = &self.upstream;
+            let checks = list.into_iter().map(|(id, site)| async move {
+                let attempt = upstream.reachable(&site);
+                (
+                    id,
+                    tokio::time::timeout(patience, attempt).await == Ok(true),
+                )
             });
             for (id, up) in futures_util::future::join_all(checks).await {
                 if let Some(r) = self.core().replicas.iter_mut().find(|r| r.id == id) {
@@ -360,15 +346,11 @@ impl Proxy {
         }
     }
 
-    async fn handle(
-        self: Arc<Self>,
-        req: Request<Incoming>,
-        from: SocketAddr,
-    ) -> Result<Reply, Infallible> {
-        let person = wants_page(req.headers());
-        let ticket = match self.start(identity(&req, from.ip())) {
+    async fn handle(self: Arc<Self>, visit: Visit) -> Response<Body> {
+        let person = wants_page(visit.request.headers());
+        let ticket = match self.start(identity(&visit.request, visit.from.ip())) {
             Ok(ticket) => ticket,
-            Err(why) => return Ok(refusal(StatusCode::SERVICE_UNAVAILABLE, why, person)),
+            Err(why) => return refusal(StatusCode::SERVICE_UNAVAILABLE, why, person),
         };
         let key = ticket.key;
         let (tx, rx) = oneshot::channel();
@@ -376,7 +358,7 @@ impl Proxy {
         // after its client has left, and that work still has to be counted.
         let proxy = self.clone();
         tokio::spawn(async move {
-            if let Err(Ok(unwanted)) = tx.send(proxy.forward(ticket, req).await) {
+            if let Err(Ok(unwanted)) = tx.send(proxy.forward(ticket, visit).await) {
                 let mut body = unwanted.into_body();
                 let drain = async { while let Some(Ok(_)) = body.frame().await {} };
                 let _ = tokio::time::timeout(UPSTREAM_TIMEOUT, drain).await;
@@ -389,75 +371,67 @@ impl Proxy {
         };
         let result = rx.await;
         guard.armed = false;
-        Ok(match result {
-            Ok(Ok(response)) => response.map(Either::Right),
+        match result {
+            Ok(Ok(response)) => response,
             _ => refusal(StatusCode::BAD_GATEWAY, "backend unavailable", person),
-        })
+        }
     }
 
     async fn forward(
         self: &Arc<Self>,
         ticket: Ticket,
-        req: Request<Incoming>,
-    ) -> Result<Response<Tracked>, ()> {
-        let key = ticket.key;
-        let (mut parts, body) = req.into_parts();
-        clean_headers(&mut parts.headers);
-        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let uri = Uri::builder()
-            .scheme("http")
-            .authority(ticket.authority.as_str())
-            .path_and_query(path)
-            .build();
-        let Ok(uri) = uri else {
-            self.finish(key, false, None);
-            return Err(());
-        };
-        parts.uri = uri;
-        let sent = self.upstream.request(Request::from_parts(parts, body));
-        match tokio::time::timeout(UPSTREAM_TIMEOUT, sent).await {
-            Ok(Ok(mut response)) => {
-                let status = response.status();
-                let took = server_timing(response.headers());
-                let ok = !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS;
-                // A page that fails for its own reasons was still worked on. One that
-                // says it is overloaded was not.
-                let busy = matches!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT
-                );
-                if is_event_stream(response.headers()) {
-                    // It stays open for as long as the visitor likes.
-                    self.finish(key, ok, took);
-                }
-                self.answering(key, ok, took);
-                clean_headers(response.headers_mut());
-                let proxy = self.clone();
-                Ok(response.map(|inner| Tracked {
-                    inner,
-                    proxy,
-                    key,
-                    ok,
-                    done: !busy,
-                    took,
-                    ended: false,
-                }))
-            }
-            Ok(Err(error)) => {
-                if error.is_connect() {
+        visit: Visit,
+    ) -> Result<Response<Body>, SendError> {
+        let Ticket { key, site } = ticket;
+        // A site over HTTPS answers to its own name. A local one may well want to
+        // know which name the visitor used.
+        let keep_host = !site.is_https();
+        let response = match exchange(visit, &self.upstream, &site, keep_host).await {
+            Ok(response) => response,
+            Err(error) => {
+                if matches!(error, SendError::Connect(_)) {
                     self.mark_down(key);
                 }
                 self.finish(key, false, None);
-                Err(())
+                return Err(error);
             }
-            Err(_) => {
-                self.finish(key, false, None);
-                Err(())
-            }
+        };
+        let status = response.status();
+        let took = server_timing(response.headers());
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            // The two now talk for as long as they like, which is not work that can
+            // be counted in requests.
+            self.finish(key, true, took);
+            return Ok(response);
         }
+        let ok = !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS;
+        // A page that fails for its own reasons was still worked on. One that says
+        // it is overloaded was not.
+        let busy = matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        );
+        if is_event_stream(response.headers()) {
+            // It stays open for as long as the visitor likes.
+            self.finish(key, ok, took);
+        }
+        self.answering(key, ok, took);
+        let proxy = self.clone();
+        Ok(response.map(|inner| {
+            let tracked = Tracked {
+                inner,
+                proxy,
+                key,
+                ok,
+                done: !busy,
+                took,
+                ended: false,
+            };
+            tracked.boxed_unsync()
+        }))
     }
 
     fn start(&self, id: Option<Identity>) -> Result<Ticket, &'static str> {
@@ -530,7 +504,7 @@ impl Proxy {
             None => has_room,
         };
         replica.inflight += 1;
-        let (replica, authority) = (replica.id, replica.authority.clone());
+        let (replica, site) = (replica.id, replica.site.clone());
         core.active.insert(
             key,
             Active {
@@ -543,7 +517,7 @@ impl Proxy {
                 id,
             },
         );
-        Ok(Ticket { key, authority })
+        Ok(Ticket { key, site })
     }
 
     /// The answer has begun to arrive.
@@ -693,13 +667,6 @@ impl Core {
     }
 }
 
-/// Waits for the signal. If nobody is left to give it, waits for ever.
-async fn told_to_stop(stop: &mut watch::Receiver<bool>) {
-    if stop.wait_for(|s| *s).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Reports that the client left, unless told that it got its answer.
 struct HangUp<'a> {
     proxy: &'a Proxy,
@@ -716,8 +683,8 @@ impl Drop for HangUp<'_> {
 }
 
 /// A response body that reports when it has been delivered.
-pub struct Tracked {
-    inner: Incoming,
+struct Tracked {
+    inner: Body,
     proxy: Arc<Proxy>,
     key: u64,
     ok: bool,
@@ -726,14 +693,14 @@ pub struct Tracked {
     ended: bool,
 }
 
-impl Body for Tracked {
+impl hyper::body::Body for Tracked {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BoxError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
         match &frame {
             None => self.ended = true,
@@ -764,9 +731,9 @@ impl Drop for Tracked {
     }
 }
 
-fn refusal(status: StatusCode, why: &'static str, person: bool) -> Reply {
+fn refusal(status: StatusCode, why: &'static str, person: bool) -> Response<Body> {
     let text: Bytes = if person { BUSY_PAGE.into() } else { why.into() };
-    let mut response = Response::new(Either::Left(Full::new(text)));
+    let mut response = Response::new(Full::new(text).map_err(Into::into).boxed_unsync());
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert("x-foresight", HeaderValue::from_static(why));
@@ -844,33 +811,6 @@ fn server_timing(headers: &HeaderMap) -> Option<Micros> {
     (ms.is_finite() && (0.0..3_600_000.0).contains(&ms)).then_some((ms * MILLI as f64) as Micros)
 }
 
-/// Drop headers that describe one connection and must not be passed on.
-fn clean_headers(headers: &mut HeaderMap) {
-    let named: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|name| name.trim().parse().ok())
-        .collect();
-    for name in named {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,22 +834,6 @@ mod tests {
         ] {
             assert_eq!(read(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn connection_headers_are_removed_with_everything_they_name() {
-        let mut map = headers(&[
-            ("connection", "close, X-Secret"),
-            ("x-secret", "1"),
-            ("te", "trailers"),
-            ("transfer-encoding", "chunked"),
-            ("accept", "*/*"),
-        ]);
-        clean_headers(&mut map);
-        assert_eq!(
-            map.keys().map(|k| k.as_str()).collect::<Vec<_>>(),
-            ["accept"]
-        );
     }
 
     #[test]

@@ -68,5 +68,5 @@ mod headers;
 mod proxy;
 mod upstream;
 pub use headers::{prepare_request, prepare_response, wants_upgrade};
-pub use proxy::{join_upgraded, passthrough};
+pub use proxy::{exchange, join_upgraded, passthrough};
 pub use upstream::Upstream;

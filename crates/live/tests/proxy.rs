@@ -4,6 +4,7 @@ use foresight::proxy::{Counters, Proxy};
 use foresight::steer::{Fault, Reason, Steering};
 use foresight_engine::draw::{Purpose, uniform};
 use foresight_engine::{Controller, MILLI, Mode, Policy, SECOND, Settings, Spread, World};
+use foresight_wire::{Door, Site};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
@@ -75,6 +76,10 @@ async fn backend(hits: Arc<AtomicU32>) -> (String, tokio::task::AbortHandle) {
     (address, task.abort_handle())
 }
 
+fn origin(address: &str) -> Site {
+    format!("http://{address}").parse().unwrap()
+}
+
 struct Setup {
     proxy: Arc<Proxy>,
     address: String,
@@ -87,11 +92,11 @@ async fn setup(policy: Policy) -> Setup {
     let hits = Arc::new(AtomicU32::new(0));
     let (upstream, backend) = backend(hits.clone()).await;
     let proxy = Proxy::new(world(), policy);
-    proxy.add_replica(upstream, false);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
+    proxy.add_replica(origin(&upstream), false);
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let address = door.local_addr().to_string();
     let (stop, stopping) = watch::channel(false);
-    tokio::spawn(proxy.clone().serve(listener, stopping));
+    tokio::spawn(proxy.clone().serve(door, stopping));
     Setup {
         proxy,
         address,
@@ -346,7 +351,7 @@ async fn every_request_is_accounted_for_under_chaos() {
     })
     .await;
     let (second, _b) = backend(Arc::default()).await;
-    let second = s.proxy.add_replica(second, true);
+    let second = s.proxy.add_replica(origin(&second), true);
     tokio::spawn(
         s.proxy
             .clone()

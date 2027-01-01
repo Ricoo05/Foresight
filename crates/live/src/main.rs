@@ -1,5 +1,6 @@
 use foresight::{api, api::Site, demo::Demo, feed::Source, proxy::Proxy, steer::Steering};
 use foresight_engine::{MILLI, Mode, Policy, SECOND, Settings, Spread, World};
+use foresight_wire::{Door, Site as Origin, TlsFiles, UpstreamOptions};
 use std::error::Error;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -14,9 +15,12 @@ Foresight steers a live system away from overload collapse.
     --seed <n>                  seed for generated traffic and service times
 
   foresight protect <site>...   protect a website of your own, learning as it goes
-    <site>                      such as http://localhost:3000; repeat for each replica
+    <site>                      such as http://localhost:3000 or https://example.com;
+                                repeat for each replica
     --listen <address>          where visitors connect, default 127.0.0.1:8080
     --port <n>                  its live page, on this computer only, default 7070
+    --cert <file> --key <file>  serve visitors over HTTPS with this certificate
+    --ca <file>                 also trust this authority when the site uses HTTPS
 
   foresight proxy [options]     protect a service you can describe in numbers
     --listen <address>          default 127.0.0.1:8080
@@ -124,15 +128,7 @@ async fn describe(mut args: Args) -> Result<(), Box<dyn Error>> {
     let listen = args.text("--listen")?.unwrap_or("127.0.0.1:8080".into());
     let mut upstreams = Vec::new();
     while let Some(upstream) = args.text("--upstream")? {
-        let address = upstream
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_string();
-        let parsed = address.parse::<hyper::http::uri::Authority>();
-        if !parsed.is_ok_and(|a| a.port().is_some()) {
-            return Err(format!("--upstream {upstream} should look like 10.0.0.5:8000").into());
-        }
-        upstreams.push(address);
+        upstreams.push(site(&upstream)?);
     }
     let needed = |name: &str| format!("{name} is required, try --help");
     if upstreams.is_empty() {
@@ -172,33 +168,35 @@ async fn describe(mut args: Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("{name} is outside the range Foresight can work with").into());
     }
     let proxy = Proxy::new(world, Policy::default());
-    serve(proxy, upstreams, &listen, Some(world), None).await
+    serve(proxy, upstreams, &listen, None, Some(world), None).await
 }
 
-/// "http://localhost:3000" as "localhost:3000".
-fn site(text: &str) -> Result<String, String> {
-    let wrong = || format!("{text} should look like http://localhost:3000");
-    if text.starts_with("https://") {
-        return Err(format!("{text}: sites over HTTPS are not supported yet"));
-    }
-    let rest = text.strip_prefix("http://").unwrap_or(text);
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let parsed: hyper::http::uri::Authority = rest.parse().map_err(|_| wrong())?;
-    if parsed.host().is_empty() || rest.contains('@') {
-        return Err(wrong());
-    }
-    match parsed.port_u16() {
-        Some(0) => Err(wrong()),
-        Some(_) => Ok(rest.to_string()),
-        // A port that is present but unreadable, such as 99999.
-        None if parsed.as_str().len() != parsed.host().len() => Err(wrong()),
-        None => Ok(format!("{rest}:80")),
-    }
+/// Reads an address the way people write them. Without a scheme it is plain HTTP.
+fn site(text: &str) -> Result<Origin, String> {
+    let full = if text.contains("://") {
+        text.to_string()
+    } else {
+        format!("http://{text}")
+    };
+    full.parse()
+        .map_err(|e| format!("{text:?} should look like http://localhost:3000: {e}"))
 }
 
 async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
     let listen = args.text("--listen")?.unwrap_or("127.0.0.1:8080".into());
     let port = args.number("--port")?.unwrap_or(7070);
+    let upstream = UpstreamOptions {
+        extra_ca: args.text("--ca")?.map(Into::into),
+        ..Proxy::patience()
+    };
+    let tls = match (args.text("--cert")?, args.text("--key")?) {
+        (Some(cert), Some(key)) => Some(TlsFiles {
+            cert: cert.into(),
+            key: key.into(),
+        }),
+        (None, None) => None,
+        _ => return Err("--cert and --key go together".into()),
+    };
     let (options, sites): (Vec<_>, Vec<_>) = args.0.into_iter().partition(|a| a.starts_with('-'));
     Args(options).done()?;
     if sites.is_empty() {
@@ -209,31 +207,36 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|s| site(s))
         .collect::<Result<Vec<_>, _>>()?;
-    if sites.contains(&listen) {
+    if sites.iter().any(|s| s.authority() == listen) {
         return Err(
             format!("{listen} is the site itself, so visitors need another address").into(),
         );
     }
-    let proxy = Proxy::learning(sites.len() as u32);
+    let proxy = Proxy::learning(sites.len() as u32, upstream);
+    if let Some(why) = proxy.fault() {
+        return Err(format!("--ca: {why}").into());
+    }
     println!("Learning what the site can do. Nothing is limited until that is known.");
-    serve(proxy, sites, &listen, None, Some((port, names))).await
+    serve(proxy, sites, &listen, tls, None, Some((port, names))).await
 }
 
 /// Put the proxy in front of the replicas until told to stop.
 async fn serve(
     proxy: std::sync::Arc<Proxy>,
-    upstreams: Vec<String>,
+    upstreams: Vec<Origin>,
     listen: &str,
+    tls: Option<TlsFiles>,
     normal: Option<World>,
     page: Option<(u16, Vec<String>)>,
 ) -> Result<(), Box<dyn Error>> {
     for upstream in upstreams {
         proxy.add_replica(upstream, false);
     }
-    let listener = TcpListener::bind(listen)
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let door = Door::open(listen, tls)
         .await
         .map_err(|e| format!("{listen}: {e}"))?;
-    let address = listener.local_addr()?;
+    let address = door.local_addr();
     // Both addresses must be free before anything starts.
     let page = match page {
         Some((port, names)) => {
@@ -244,7 +247,7 @@ async fn serve(
         }
         None => None,
     };
-    println!("Listening on http://{address}");
+    println!("Listening on {scheme}://{address}");
     // An overloaded site can be slow to accept a connection without being gone.
     let (every, patience) = (Duration::from_secs(1), Duration::from_secs(3));
     tokio::spawn(proxy.clone().probe(every, patience));
@@ -267,13 +270,28 @@ async fn serve(
     }
     let reporter = tokio::spawn(report(proxy.clone(), steering));
     let (stop, stopping) = watch::channel(false);
-    let server = tokio::spawn(proxy.serve(listener, stopping));
-    tokio::signal::ctrl_c().await?;
+    let server = tokio::spawn(proxy.serve(door, stopping));
+    told_to_stop().await?;
     println!("Finishing requests in progress");
     let _ = stop.send(true);
     server.await?;
     reporter.abort();
     Ok(())
+}
+
+/// Ctrl-C, or the polite signal that service managers send.
+async fn told_to_stop() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            asked = tokio::signal::ctrl_c() => asked,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 /// Print a line whenever the setting or the mode changes.
@@ -319,6 +337,7 @@ mod tests {
     #[test]
     fn sites_are_read_the_way_people_write_them() {
         for (text, want) in [
+            ("https://example.com", "example.com:443"),
             ("http://localhost:3000", "localhost:3000"),
             ("http://localhost:3000/", "localhost:3000"),
             ("localhost:3000", "localhost:3000"),
@@ -326,12 +345,11 @@ mod tests {
             ("http://[::1]:3000", "[::1]:3000"),
             ("http://[::1]", "[::1]:80"),
         ] {
-            assert_eq!(site(text).as_deref(), Ok(want), "{text}");
+            assert_eq!(site(text).unwrap().authority(), want, "{text}");
         }
         for bad in [
             "",
             "http://",
-            "https://example.com",
             "http://a b",
             "http://me:secret@example.com",
             "http://example.com:99999",

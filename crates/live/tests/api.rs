@@ -214,7 +214,7 @@ async fn streams_start_with_the_past_and_slow_readers_do_no_harm() {
 async fn the_page_of_a_real_website_cannot_change_anything() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let proxy = Proxy::learning(1);
+    let proxy = Proxy::learning(1, Proxy::patience());
     let steering = Steering::start(&proxy, Settings::default(), None, 1);
     let site = api::Site {
         proxy,

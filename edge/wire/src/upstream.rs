@@ -60,6 +60,11 @@ impl Upstream {
         Self(Arc::new(pools))
     }
 
+    /// What is wrong with the options, if anything. Every send would fail with it.
+    pub fn fault(&self) -> Option<&str> {
+        self.0.as_ref().as_ref().err().map(String::as_str)
+    }
+
     /// Stream one request to the configured origin, returning on response headers.
     /// The visitor can control the path and query, never the connection target.
     pub async fn send(

@@ -7,6 +7,7 @@ use crate::steer::{Fault, Steering};
 use bytes::Bytes;
 use foresight_engine::draw::{Purpose, normal, uniform};
 use foresight_engine::{Controller, MILLI, Policy, SECOND, Settings, Spread, World};
+use foresight_wire::{Door, Site};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -126,10 +127,10 @@ impl Demo {
         let mut lanes = Vec::new();
         for (name, policy) in LANES.into_iter().zip(policies) {
             let proxy = Proxy::new(normal, policy);
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let door = Door::open("127.0.0.1:0", None).await?;
             let lane = Arc::new(Lane {
                 name,
-                address: listener.local_addr()?.to_string(),
+                address: door.local_addr().to_string(),
                 client: Client::builder(TokioExecutor::new())
                     .pool_timer(TokioTimer::new())
                     .pool_idle_timeout(Duration::from_secs(10))
@@ -141,11 +142,7 @@ impl Demo {
                 proxy: proxy.clone(),
             });
             lane.set_replicas(|| normal.replicas).await?;
-            tokio::spawn(
-                proxy
-                    .clone()
-                    .serve(listener, watch::channel(false).1.clone()),
-            );
+            tokio::spawn(proxy.clone().serve(door, watch::channel(false).1.clone()));
             tokio::spawn(proxy.probe(Duration::from_millis(250), Duration::from_millis(500)));
             tokio::spawn(lane.clone().scale());
             lanes.push(lane);
@@ -410,7 +407,7 @@ impl Lane {
         }
         while usual.len() < count as usize {
             let backend = Backend::start(Work::render(&self.store)).await?;
-            let id = self.proxy.add_replica(backend.address.clone(), false);
+            let id = self.proxy.add_replica(backend.site(), false);
             usual.push((id, backend));
         }
         Ok(())
@@ -435,10 +432,9 @@ impl Lane {
             while due.first().is_some_and(|t| *t <= Instant::now()) {
                 due.remove(0);
                 match Backend::start(Work::render(&self.store)).await {
-                    Ok(backend) => running.push((
-                        self.proxy.add_replica(backend.address.clone(), true),
-                        backend,
-                    )),
+                    Ok(backend) => {
+                        running.push((self.proxy.add_replica(backend.site(), true), backend))
+                    }
                     Err(_) => due.push(Instant::now() + boot),
                 }
             }
@@ -476,7 +472,7 @@ enum Work {
         slots: Semaphore,
         waiting: AtomicU32,
         store: String,
-        client: Inner,
+        client: Box<Inner>,
     },
 }
 
@@ -486,9 +482,11 @@ impl Work {
             slots: Semaphore::new(normal_world().slots_per_replica as usize),
             waiting: AtomicU32::new(0),
             store: store.into(),
-            client: Client::builder(TokioExecutor::new())
-                .pool_timer(TokioTimer::new())
-                .build_http(),
+            client: Box::new(
+                Client::builder(TokioExecutor::new())
+                    .pool_timer(TokioTimer::new())
+                    .build_http(),
+            ),
         }
     }
 
@@ -599,6 +597,11 @@ struct Backend {
 }
 
 impl Backend {
+    fn site(&self) -> Site {
+        let origin = format!("http://{}", self.address);
+        origin.parse().expect("its own address")
+    }
+
     async fn start(work: Work) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?.to_string();
