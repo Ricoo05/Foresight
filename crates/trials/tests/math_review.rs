@@ -73,6 +73,47 @@ fn rate_is_not_inflated_by_rounding_each_interarrival() {
     assert_eq!(bad, 0);
 }
 
+fn pending(age: u64) -> Observed {
+    Observed {
+        inflight: vec![Inflight {
+            age,
+            attempt: 0,
+            client_waiting: true,
+        }],
+        ..Observed::default()
+    }
+}
+
+#[test]
+fn resumed_requests_keep_their_age_and_work() {
+    let world = World {
+        arrival_rate: 0.,
+        service_mean: 100 * MILLI,
+        spread: Spread::Fixed,
+        max_retries: 0,
+        ..normal()
+    };
+    let mut bad = 0;
+    for seed in 77101..77106 {
+        let mut s = Sim::resume(world, Policy::default(), &pending(40 * MILLI), seed);
+        let age = s.observe().inflight[0].age;
+        s.watch();
+        s.advance(SECOND);
+        let events = s.take_events();
+        println!("resume seed={seed} age={age} events={events:?}");
+        bad += usize::from(
+            age != 40 * MILLI
+                || !events
+                    .iter()
+                    .any(|(at, e)| matches!(e, Event::Answered{waited} if *waited==at+40*MILLI))
+                || !events
+                    .iter()
+                    .any(|(_, e)| matches!(e,Event::Served{took} if *took==100*MILLI)),
+        );
+    }
+    assert_eq!(bad, 0);
+}
+
 #[test]
 fn changed_fallback_does_not_score_an_obsolete_forecast() {
     let w = normal();

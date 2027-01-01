@@ -87,6 +87,8 @@ impl World {
 struct Attempt {
     id: u64,
     started: Micros,
+    /// Time already spent in the system when resuming a snapshot.
+    prior_age: Micros,
     number: u8,
     /// Time spent being served, known once a slot is taken.
     service: Micros,
@@ -276,6 +278,7 @@ impl Sim {
             let index = sim.store(Attempt {
                 id,
                 started: 0,
+                prior_age: seen.age,
                 number: seen.attempt,
                 service: 0,
                 client_waiting: seen.client_waiting,
@@ -287,9 +290,16 @@ impl Sim {
                 sim.timers.push_back((left, index));
             }
             if sim.serving.len() < sim.slots() {
-                let full = world.service_time(seed, id, seen.attempt) as f64;
-                let left = full * uniform(seed, Purpose::Residual, id, seen.attempt);
-                sim.serving.push(Reverse((left as Micros, index)));
+                let sample = world.service_time(seed, id, seen.attempt);
+                let u = uniform(seed, Purpose::Residual, id, seen.attempt);
+                // Age includes any queue time, so the exact start is unknown.
+                // Service can never have started before the request arrived.
+                let elapsed = ((sample as f64 * u) as Micros)
+                    .min(seen.age)
+                    .min(sample - 1);
+                let (full, left) = (sample, sample - elapsed);
+                sim.attempts[index as usize].service = full;
+                sim.serving.push(Reverse((left, index)));
             } else {
                 sim.queue.push_back(index);
             }
@@ -452,7 +462,7 @@ impl Sim {
     pub fn observe(&self) -> Observed {
         let mut inflight = Vec::with_capacity(self.inflight() as usize);
         for a in self.attempts.iter().filter(|a| a.at_backend) {
-            let age = self.now - a.started;
+            let age = a.prior_age.saturating_add(self.now - a.started);
             inflight.push(Inflight {
                 age,
                 attempt: a.number,
@@ -598,6 +608,7 @@ impl Sim {
         let index = self.store(Attempt {
             id,
             started: self.now,
+            prior_age: 0,
             number,
             service: 0,
             client_waiting: true,
@@ -628,7 +639,7 @@ impl Sim {
         a.at_backend = false;
         let was_waiting = std::mem::take(&mut a.client_waiting);
         let (id, number, took) = (a.id, a.number, a.service);
-        let waited = self.now - a.started;
+        let waited = a.prior_age.saturating_add(self.now - a.started);
         self.notice(Event::Left { done: finished });
         if finished {
             self.notice(Event::Served { took });
