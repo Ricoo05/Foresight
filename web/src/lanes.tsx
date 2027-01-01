@@ -94,7 +94,7 @@ function Lamps({ lane }: { lane: LaneState }) {
   const wait = lane.starting[0]
   if (wait !== undefined) lamps.push('starting')
   const running = lane.up + lane.extra
-  const text = wait === undefined ? `${running} replica${running === 1 ? '' : 's'}` : `${running}, next in ${Math.ceil(wait)} s`
+  const text = wait === undefined ? `${running} replica${running === 1 ? '' : 's'}` : wait < 0.5 ? `${running}, next now` : `${running}, next in ${Math.ceil(wait)} s`
   return (
     <span class="lamps">
       {lamps.map((kind, i) => (

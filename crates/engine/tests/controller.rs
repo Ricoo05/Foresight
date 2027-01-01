@@ -92,22 +92,28 @@ fn a_smaller_copy_gives_the_same_answer() {
         queue_per_replica: 2000,
         ..demo()
     };
-    // Checked both while healthy and while a slowdown overloads it.
+    // Checked while healthy and while overloaded, with slots that do and do not
+    // divide evenly.
     for service in [40, 70] {
-        let world = World {
-            service_mean: service * MILLI,
-            ..world
-        };
-        same_at_both_sizes(world);
+        for slots in [40, 41, 37] {
+            let world = World {
+                service_mean: service * MILLI,
+                slots_per_replica: slots,
+                ..world
+            };
+            for max_extra in [0, 1] {
+                same_at_both_sizes(world, max_extra);
+            }
+        }
     }
 }
 
-fn same_at_both_sizes(world: World) {
+fn same_at_both_sizes(world: World, max_extra: u8) {
     let mut sim = Sim::new(world, Policy::default(), 5);
     sim.watch();
     sim.advance(3 * SECOND);
     let seen = sim.observe();
-    let policies = candidates(&world, 0, Policy::default(), 1);
+    let policies = candidates(&world, 0, Policy::default(), max_extra);
     let full = Settings {
         max_attempts: f64::MAX,
         ..settings(4)
@@ -423,4 +429,20 @@ fn clients_who_leave_early_do_not_make_everyone_look_impatient() {
         e.estimate(90 * SECOND, 3).world.client_timeout,
         2_500 * MILLI
     );
+}
+
+#[test]
+fn fixed_limits_never_shut_everyone_out() {
+    let mut g = Gen(12);
+    for _ in 0..20_000 {
+        let w = World {
+            service_mean: 1 + g.below(30 * SECOND),
+            ..random_world(&mut g)
+        };
+        let p = Controller::fixed_limits(&w);
+        assert!(
+            p.inflight_limit.unwrap() >= (w.replicas * w.slots_per_replica).max(1),
+            "{w:?} {p:?}"
+        );
+    }
 }

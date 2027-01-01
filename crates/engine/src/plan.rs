@@ -128,19 +128,31 @@ fn shrink(
     let tries = 1.0 + f64::from(world.max_retries) * world.retry_chance;
     let work = seen.inflight.len() as f64
         + world.arrival_rate * tries * settings.horizon as f64 / SECOND as f64 / 10.0;
-    let slots = world.slots_per_replica;
     let want = (work / settings.max_attempts).ceil().max(1.0) as u32;
-    // Slots must divide evenly or the small copy has the wrong capacity.
-    let factor = (1..=want.min(slots))
+    let scales = policies.iter().any(|p| p.extra_replicas > 0);
+    if !scales && seen.extra_ready == 0 && seen.starting.is_empty() && world.replicas > 1 {
+        // All replicas share one queue here, so they can count as one large one.
+        world.slots_per_replica = world.slots_per_replica.saturating_mul(world.replicas);
+        world.queue_per_replica = world.queue_per_replica.saturating_mul(world.replicas);
+        world.replicas = 1;
+    }
+    let slots = world.slots_per_replica;
+    // Keep a few slots, or rounding would spoil the copy. An even split is exact
+    // and can go further.
+    let even = (1..=want.min(slots))
         .rev()
-        .find(|f| slots.is_multiple_of(*f))
-        .unwrap_or(1);
+        .find(|f| slots.is_multiple_of(*f));
+    let factor = even.unwrap_or(1).max(want.min(slots / 8));
     if factor == 1 {
         return (seen.clone(), 1.0);
     }
     let step = factor as usize;
+    let fewer = (f64::from(slots) / f64::from(factor)).round().max(1.0);
+    // Make up for the rounding, so that capacity shrinks by exactly the factor.
+    let correction = fewer * f64::from(factor) / f64::from(slots);
+    world.service_mean = ((world.service_mean as f64 * correction) as Micros).max(1);
     world.arrival_rate /= f64::from(factor);
-    world.slots_per_replica /= factor;
+    world.slots_per_replica = fewer as u32;
     world.queue_per_replica /= factor;
     for policy in policies {
         policy.inflight_limit = policy.inflight_limit.map(|l| l.div_ceil(factor));

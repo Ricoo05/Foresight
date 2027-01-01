@@ -1,11 +1,13 @@
 import { defineConfig, devices } from '@playwright/test'
 
 // Each browser gets a Foresight of its own, so they can run side by side.
-const browsers = [
+// BROWSER=firefox runs just one.
+const all = [
   ['chromium', 7181, devices['Desktop Chrome']],
   ['firefox', 7182, devices['Desktop Firefox']],
   ['webkit', 7183, devices['Desktop Safari']],
 ] as const
+const browsers = all.filter(([name]) => !process.env['BROWSER'] || name === process.env['BROWSER'])
 
 export default defineConfig({
   testDir: 'e2e',

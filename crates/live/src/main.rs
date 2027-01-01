@@ -118,9 +118,10 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
             .trim_start_matches("http://")
             .trim_end_matches('/')
             .to_string();
-        address
-            .parse::<hyper::http::uri::Authority>()
-            .map_err(|e| format!("--upstream {upstream}: {e}"))?;
+        let parsed = address.parse::<hyper::http::uri::Authority>();
+        if !parsed.is_ok_and(|a| a.port().is_some()) {
+            return Err(format!("--upstream {upstream} should look like 10.0.0.5:8000").into());
+        }
         upstreams.push(address);
     }
     let needed = |name: &str| format!("{name} is required, try --help");
@@ -129,28 +130,36 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
     }
     let world = World {
         arrival_rate: args.number("--rate")?.ok_or_else(|| needed("--rate"))?,
-        service_mean: args
-            .number::<u64>("--service-ms")?
-            .ok_or_else(|| needed("--service-ms"))?
-            * MILLI,
+        service_mean: u64::from(
+            args.number::<u32>("--service-ms")?
+                .ok_or_else(|| needed("--service-ms"))?,
+        ) * MILLI,
         spread: Spread::LogNormal(0.5),
         replicas: upstreams.len() as u32,
         slots_per_replica: args.number("--slots")?.ok_or_else(|| needed("--slots"))?,
         queue_per_replica: 10_000,
-        client_timeout: args.number::<u64>("--timeout-ms")?.unwrap_or(1000) * MILLI,
+        client_timeout: u64::from(args.number::<u32>("--timeout-ms")?.unwrap_or(1000)) * MILLI,
         max_retries: args.number("--retries")?.unwrap_or(3),
         retry_chance: 1.0,
         backoff: 100 * MILLI,
         boot_time: 30 * SECOND,
     };
     args.done()?;
-    if world.slots_per_replica == 0
-        || world.service_mean == 0
-        || world.client_timeout == 0
-        || !world.arrival_rate.is_finite()
-        || world.arrival_rate < 0.0
-    {
-        return Err("--slots, --service-ms, --timeout-ms and --rate must be above zero".into());
+    let sane = [
+        ("--slots", (1..=100_000).contains(&world.slots_per_replica)),
+        (
+            "--service-ms",
+            (MILLI..=600 * SECOND).contains(&world.service_mean),
+        ),
+        (
+            "--timeout-ms",
+            (MILLI..=600 * SECOND).contains(&world.client_timeout),
+        ),
+        ("--rate", (0.0..=1e6).contains(&world.arrival_rate)),
+        ("--retries", world.max_retries <= 20),
+    ];
+    if let Some((name, _)) = sane.iter().find(|s| !s.1) {
+        return Err(format!("{name} is outside the range Foresight can work with").into());
     }
     let proxy = Proxy::new(world, Policy::default());
     for upstream in upstreams {

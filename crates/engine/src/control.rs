@@ -94,9 +94,14 @@ impl Controller {
     pub fn fixed_limits(normal: &World) -> Policy {
         let patience = normal.client_timeout as f64 / SECOND as f64;
         let limit = normal.capacity(normal.replicas) * patience * 0.5;
+        // Never so low that a free slot stays empty.
+        let slots = normal
+            .replicas
+            .saturating_mul(normal.slots_per_replica)
+            .max(1);
         Policy {
             retry_percent: Some(20),
-            inflight_limit: Some(limit as u32),
+            inflight_limit: Some((limit as u32).max(slots)),
             extra_replicas: 0,
         }
     }
