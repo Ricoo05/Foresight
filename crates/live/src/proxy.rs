@@ -17,6 +17,8 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -24,11 +26,17 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 
+/// Shown to people who are turned away. It tries again by itself, and a little of
+/// the wait is random so that everybody does not return at once.
+const BUSY_PAGE: &str = include_str!("busy.html");
 const MAX_CONNECTIONS: usize = 8_192;
 const MAX_REMEMBERED: usize = 50_000;
 /// A client that has not come back this long after a failure has given up.
 const GONE_AFTER: Micros = 3 * SECOND;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// An answer still being sent after this long is a download or a stream. Its pace
+/// is the visitor's, so it no longer counts as work for the service.
+const STREAMING_AFTER: Micros = SECOND / 2;
 
 pub type Reply = Response<Either<Full<Bytes>, Tracked>>;
 type Upstream = Client<HttpConnector, Incoming>;
@@ -62,6 +70,8 @@ struct Active {
     since: Micros,
     attempt: u8,
     waiting: bool,
+    /// When the service began to answer, and the time it says it took.
+    answering: Option<(Micros, Option<Micros>)>,
     replica: u32,
     /// Sent to a replica with a free slot, so its time holds no queueing.
     unqueued: bool,
@@ -93,13 +103,18 @@ pub struct Proxy {
     started: Instant,
     upstream: Upstream,
     policy: watch::Sender<Policy>,
-    slots_per_replica: u32,
+    /// Requests one replica handles at once, if somebody said.
+    slots_per_replica: Option<u32>,
 }
 
 /// What the planner needs to know about this moment.
 pub struct Look {
     pub now: Micros,
     pub estimate: Estimate,
+    /// An ordinary day at this service, if that had to be learned.
+    pub ordinary: Option<World>,
+    /// False while too little has been seen to plan with.
+    pub ready: bool,
     pub seen: Observed,
     pub counters: Counters,
 }
@@ -110,14 +125,25 @@ struct Ticket {
 }
 
 impl Proxy {
+    /// For a service whose ordinary day is known.
     pub fn new(normal: World, policy: Policy) -> Arc<Self> {
+        let slots = Some(normal.slots_per_replica);
+        Self::with(Estimator::new(normal), slots, policy)
+    }
+
+    /// For a website nobody has described. It is let be until it has been learned.
+    pub fn learning(replicas: u32) -> Arc<Self> {
+        Self::with(Estimator::learning(replicas), None, Policy::default())
+    }
+
+    fn with(estimator: Estimator, slots_per_replica: Option<u32>, policy: Policy) -> Arc<Self> {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(1)));
         Arc::new(Self {
             core: Mutex::new(Core {
                 gate: Gate::new(policy),
-                estimator: Estimator::new(normal),
+                estimator,
                 replicas: Vec::new(),
                 starting: Vec::new(),
                 active: HashMap::new(),
@@ -132,7 +158,7 @@ impl Proxy {
                 .pool_idle_timeout(Duration::from_secs(20))
                 .build(connector),
             policy: watch::channel(policy).0,
-            slots_per_replica: normal.slots_per_replica,
+            slots_per_replica,
         })
     }
 
@@ -216,6 +242,7 @@ impl Proxy {
 
     pub fn look(&self) -> Look {
         let now = self.now();
+        self.let_streams_go(now);
         let mut core = self.core();
         core.forget_the_gone(now);
         let usual = core.replicas.iter().filter(|r| r.up && !r.extra).count() as u32;
@@ -254,6 +281,8 @@ impl Proxy {
         Look {
             now,
             estimate,
+            ordinary: core.estimator.ordinary(),
+            ready: core.estimator.ready(),
             seen,
             counters: core.counters,
         }
@@ -268,7 +297,7 @@ impl Proxy {
                 a = listener.accept() => a,
                 () = told_to_stop(&mut stop) => break,
             };
-            let Ok((stream, _)) = accepted else {
+            let Ok((stream, from)) = accepted else {
                 // Usually out of file descriptors. Give others time to close.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
@@ -278,7 +307,7 @@ impl Proxy {
             let mut stop = stop.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let service = service_fn(move |req| proxy.clone().handle(req));
+                let service = service_fn(move |req| proxy.clone().handle(req, from));
                 let connection = hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(30))
@@ -324,10 +353,15 @@ impl Proxy {
         }
     }
 
-    async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
-        let ticket = match self.start(request_id(req.headers())) {
+    async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        from: SocketAddr,
+    ) -> Result<Reply, Infallible> {
+        let person = wants_page(req.headers());
+        let ticket = match self.start(identity(&req, from.ip())) {
             Ok(ticket) => ticket,
-            Err(why) => return Ok(refusal(StatusCode::SERVICE_UNAVAILABLE, why)),
+            Err(why) => return Ok(refusal(StatusCode::SERVICE_UNAVAILABLE, why, person)),
         };
         let key = ticket.key;
         let (tx, rx) = oneshot::channel();
@@ -350,7 +384,7 @@ impl Proxy {
         guard.armed = false;
         Ok(match result {
             Ok(Ok(response)) => response.map(Either::Right),
-            _ => refusal(StatusCode::BAD_GATEWAY, "backend unavailable"),
+            _ => refusal(StatusCode::BAD_GATEWAY, "backend unavailable", person),
         })
     }
 
@@ -377,8 +411,22 @@ impl Proxy {
         match tokio::time::timeout(UPSTREAM_TIMEOUT, sent).await {
             Ok(Ok(mut response)) => {
                 let status = response.status();
-                let ok = !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS;
                 let took = server_timing(response.headers());
+                let ok = !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS;
+                // A page that fails for its own reasons was still worked on. One that
+                // says it is overloaded was not.
+                let busy = matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                );
+                if is_event_stream(response.headers()) {
+                    // It stays open for as long as the visitor likes.
+                    self.finish(key, ok, took);
+                }
+                self.answering(key, ok, took);
                 clean_headers(response.headers_mut());
                 let proxy = self.clone();
                 Ok(response.map(|inner| Tracked {
@@ -386,6 +434,7 @@ impl Proxy {
                     proxy,
                     key,
                     ok,
+                    done: !busy,
                     took,
                     ended: false,
                 }))
@@ -404,13 +453,20 @@ impl Proxy {
         }
     }
 
-    fn start(&self, id: Option<Box<str>>) -> Result<Ticket, &'static str> {
+    fn start(&self, id: Option<Identity>) -> Result<Ticket, &'static str> {
         let now = self.now();
         let mut guard = self.core();
         let core = &mut *guard;
         let key = core.next_key;
         core.next_key += 1;
-        let before = id.as_ref().and_then(|id| core.clients.get(id).copied());
+        let sure = id.as_ref().is_some_and(|id| id.sure);
+        let id = id.map(|id| id.text);
+        let before = id
+            .as_ref()
+            .and_then(|id| core.clients.get(id).copied())
+            // Two people behind one address may want the same page at once. Only
+            // after a failure is the second request likely to be a second try.
+            .filter(|c| sure || c.failed_at.is_some());
         let attempt = before.map_or(0, |c| c.attempt.saturating_add(1));
         match before {
             None => {
@@ -460,8 +516,12 @@ impl Proxy {
             core.client_failed(now, id.as_deref(), key);
             return Err("no backend is up");
         };
+        let has_room = core.estimator.entered(now);
         let replica = &mut core.replicas[choice];
-        let unqueued = replica.inflight < self.slots_per_replica;
+        let unqueued = match self.slots_per_replica {
+            Some(slots) => replica.inflight < slots,
+            None => has_room,
+        };
         replica.inflight += 1;
         let (replica, authority) = (replica.id, replica.authority.clone());
         core.active.insert(
@@ -470,12 +530,36 @@ impl Proxy {
                 since: now,
                 attempt,
                 waiting: true,
+                answering: None,
                 replica,
                 unqueued,
                 id,
             },
         );
         Ok(Ticket { key, authority })
+    }
+
+    /// The answer has begun to arrive.
+    fn answering(&self, key: u64, ok: bool, took: Option<Micros>) {
+        let now = self.now();
+        if let Some(active) = self.core().active.get_mut(&key).filter(|_| ok) {
+            active.answering = Some((now, took));
+        }
+    }
+
+    /// Stop counting answers that have become downloads or streams.
+    fn let_streams_go(&self, now: Micros) {
+        let streams: Vec<(u64, Option<Micros>)> = self
+            .core()
+            .active
+            .iter()
+            .filter_map(|(key, a)| Some((*key, a.answering?)))
+            .filter(|(_, (at, _))| at + STREAMING_AFTER < now)
+            .map(|(key, (_, took))| (key, took))
+            .collect();
+        for (key, took) in streams {
+            self.finish(key, true, took);
+        }
     }
 
     fn mark_down(&self, key: u64) {
@@ -503,19 +587,28 @@ impl Proxy {
     }
 
     /// The backend is done with this request, one way or another.
+    /// `done` is false when the service was overloaded or out of reach.
     fn finish(&self, key: u64, ok: bool, took: Option<Micros>) {
+        self.settle(key, ok, ok, took);
+    }
+
+    fn settle(&self, key: u64, ok: bool, done: bool, took: Option<Micros>) {
         let now = self.now();
         let mut core = self.core();
         let Some(active) = core.active.remove(&key) else {
             return;
         };
+        core.estimator.left(now, done);
         if let Some(r) = core.replicas.iter_mut().find(|r| r.id == active.replica) {
             r.inflight = r.inflight.saturating_sub(1);
         }
         if ok {
             // Backends that do not report their own timing are timed from here, but
             // only when the request did not have to queue first.
-            let own = active.unqueued.then(|| now.saturating_sub(active.since));
+            let own = active.unqueued.then(|| {
+                let end = active.answering.map_or(now, |a| a.0);
+                end.saturating_sub(active.since)
+            });
             if let Some(took) = took.or(own) {
                 core.estimator.served(now, took);
             }
@@ -604,6 +697,7 @@ pub struct Tracked {
     proxy: Arc<Proxy>,
     key: u64,
     ok: bool,
+    done: bool,
     took: Option<Micros>,
     ended: bool,
 }
@@ -619,7 +713,10 @@ impl Body for Tracked {
         let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
         match &frame {
             None => self.ended = true,
-            Some(Err(_)) => self.ok = false,
+            Some(Err(_)) => {
+                self.ok = false;
+                self.done = false;
+            }
             Some(Ok(_)) => {}
         }
         Poll::Ready(frame)
@@ -639,17 +736,70 @@ impl Drop for Tracked {
         if self.ok && !self.ended && !self.inner.is_end_stream() {
             self.proxy.hang_up(self.key);
         }
-        self.proxy.finish(self.key, self.ok, self.took);
+        self.proxy.settle(self.key, self.ok, self.done, self.took);
     }
 }
 
-fn refusal(status: StatusCode, why: &'static str) -> Reply {
-    let mut response = Response::new(Either::Left(Full::from(why)));
+fn refusal(status: StatusCode, why: &'static str, person: bool) -> Reply {
+    let text: Bytes = if person { BUSY_PAGE.into() } else { why.into() };
+    let mut response = Response::new(Either::Left(Full::new(text)));
     *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert("x-foresight", HeaderValue::from_static(why));
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let kind = if person {
+        "text/html; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     response
-        .headers_mut()
-        .insert("x-foresight", HeaderValue::from_static(why));
-    response
+}
+
+/// Whether a person is about to look at the answer.
+fn wants_page(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"))
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().starts_with("text/event-stream"))
+}
+
+/// Who is asking, for recognising a second try.
+struct Identity {
+    text: Box<str>,
+    /// The client named the request itself. Otherwise this is a good guess.
+    sure: bool,
+}
+
+/// Programs can name their requests. People press refresh, so the same page asked
+/// for by the same browser at the same address is taken to be the same wish.
+fn identity<B>(req: &Request<B>, from: IpAddr) -> Option<Identity> {
+    if let Some(text) = request_id(req.headers()) {
+        return Some(Identity { text, sure: true });
+    }
+    let mut hash = DefaultHasher::new();
+    from.hash(&mut hash);
+    req.method().as_str().hash(&mut hash);
+    req.uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .hash(&mut hash);
+    for name in ["x-forwarded-for", "user-agent", "cookie"] {
+        req.headers()
+            .get(name)
+            .map(|v| v.as_bytes())
+            .hash(&mut hash);
+    }
+    let text = format!("guess {:x}", hash.finish()).into();
+    Some(Identity { text, sure: false })
 }
 
 fn request_id(headers: &HeaderMap) -> Option<Box<str>> {
