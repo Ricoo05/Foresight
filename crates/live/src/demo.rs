@@ -620,7 +620,12 @@ impl Backend {
                         let work = work.clone();
                         let service = service_fn(move |req| {
                             let work = work.clone();
-                            async move { Ok::<_, Infallible>(work.run(req).await) }
+                            // Like most services, it does not notice that a reader left.
+                            let answer = tokio::spawn(async move { work.run(req).await });
+                            async move {
+                                let failed = |_| status(StatusCode::INTERNAL_SERVER_ERROR);
+                                Ok::<_, Infallible>(answer.await.unwrap_or_else(failed))
+                            }
                         });
                         connections.spawn(async move {
                             let _ = hyper::server::conn::http1::Builder::new()

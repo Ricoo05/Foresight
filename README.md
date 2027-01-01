@@ -106,7 +106,8 @@ cargo run --release -p foresight -- protect http://localhost:3000 --listen 0.0.0
 ```
 
 Send visitors to port 8080 and watch the live page at <http://127.0.0.1:7070>. Repeat
-the address for each copy of the site. It works with any language or framework,
+the address for each copy of the site. The site may also be at an `https://` address,
+and WebSockets pass through. It works with any language or framework,
 because it only sees requests go in and answers come out.
 
 For the first ten seconds and fifty answers it only watches. After that it limits
@@ -114,6 +115,17 @@ what goes in when it foresees trouble. People who are turned away see a short pa
 that tries again by itself, and programs get a `503` with `retry-after`.
 
 It protects a website only if you run it in front of that website.
+
+To serve visitors over HTTPS and HTTP/2, give it a certificate. A renewed file is picked
+up without a restart:
+
+```bash
+cargo run --release -p foresight -- protect http://localhost:3000 \
+  --listen 0.0.0.0:8443 --cert fullchain.pem --key privkey.pem
+```
+
+If the site itself uses a certificate that only your company trusts, add
+`--ca company.pem`.
 
 ### With numbers
 
@@ -143,7 +155,9 @@ returns once its predictions are right again.
 ## Limits of this project
 
 - It is a working demonstration, not something proven in production.
-- It speaks HTTP/1.1 without TLS or WebSockets so far, and runs as a single instance.
+- It runs as a single instance, and speaks HTTP/1.1 and HTTP/2 but not HTTP/3.
+- An open WebSocket does not count as work, so a site whose load comes from its
+  messages is not protected from them.
 - It assumes one pool of similar replicas and a steady mix of requests. Very
   different kinds of request behind one proxy would make its estimates poor.
 - It learns a site's size only by seeing it struggle. Until then it assumes that the

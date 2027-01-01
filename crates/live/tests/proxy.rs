@@ -4,13 +4,15 @@ use foresight::proxy::{Counters, Proxy};
 use foresight::steer::{Fault, Reason, Steering};
 use foresight_engine::draw::{Purpose, uniform};
 use foresight_engine::{Controller, MILLI, Mode, Policy, SECOND, Settings, Spread, World};
-use foresight_wire::{Door, Site};
+use foresight_wire::{Door, Site, Visit};
+use http_body_util::{BodyExt, Empty};
+use hyper::Response;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{sleep, timeout};
 
 fn world() -> World {
@@ -89,9 +91,13 @@ struct Setup {
 }
 
 async fn setup(policy: Policy) -> Setup {
+    setup_for(world(), policy).await
+}
+
+async fn setup_for(world: World, policy: Policy) -> Setup {
     let hits = Arc::new(AtomicU32::new(0));
     let (upstream, backend) = backend(hits.clone()).await;
-    let proxy = Proxy::new(world(), policy);
+    let proxy = Proxy::new(world, policy);
     proxy.add_replica(origin(&upstream), false);
     let door = Door::open("127.0.0.1:0", None).await.unwrap();
     let address = door.local_addr().to_string();
@@ -148,7 +154,7 @@ async fn requests_pass_through_without_connection_headers() {
         &s.address,
         &get(
             "/hello?a=1",
-            "x-mine: yes\r\nte: trailers\r\nproxy-authorization: secret\r\n",
+            "x-mine: yes\r\nte: gzip, trailers\r\nkeep-alive: 5\r\nproxy-authorization: secret\r\n",
         ),
     )
     .await;
@@ -156,19 +162,24 @@ async fn requests_pass_through_without_connection_headers() {
     assert!(
         reply.contains("GET /hello?a=1")
             && reply.contains("x-mine: yes")
-            && reply.contains("host: example.test"),
+            && reply.contains("host: example.test")
+            && reply.contains("te: trailers"),
         "{reply}"
     );
     assert!(
-        !reply.contains("secret") && !reply.contains("trailers") && !reply.contains("timeout=9"),
+        !reply.contains("secret") && !reply.contains("gzip") && !reply.contains("timeout=9"),
         "{reply}"
     );
     assert_eq!(settle(&s.proxy).await.answered, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_that_leaves_still_counts_until_the_work_is_done() {
-    let s = setup(Policy::default()).await;
+async fn a_client_that_leaves_still_counts_for_as_long_as_the_work_usually_takes() {
+    let slow = World {
+        service_mean: 600 * MILLI,
+        ..world()
+    };
+    let s = setup_for(slow, Policy::default()).await;
     let mut stream = TcpStream::connect(&s.address).await.unwrap();
     stream
         .write_all(&get("/wait/600", "x-request-id: a\r\n"))
@@ -190,6 +201,81 @@ async fn a_client_that_leaves_still_counts_until_the_work_is_done() {
     );
     let c = settle(&s.proxy).await;
     assert_eq!((c.arrivals, c.attempts, c.answered, c.wasted), (1, 2, 1, 1));
+}
+
+/// A website with a few places and a queue. It either drops a request whose visitor
+/// has left, or carries on.
+async fn queueing_site(places: usize, drops: bool) -> (String, Arc<AtomicU32>) {
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let address = door.local_addr().to_string();
+    let (places, worked) = (
+        Arc::new(Semaphore::new(places)),
+        Arc::new(AtomicU32::new(0)),
+    );
+    let count = worked.clone();
+    let handle = move |_: Visit| {
+        let (places, worked) = (places.clone(), worked.clone());
+        async move {
+            let work = async move {
+                let _place = places.acquire().await.unwrap();
+                worked.fetch_add(1, Relaxed);
+                sleep(Duration::from_millis(40)).await;
+            };
+            if drops {
+                work.await;
+            } else {
+                tokio::spawn(work).await.unwrap();
+            }
+            Response::new(Empty::new().map_err(Into::into).boxed_unsync())
+        }
+    };
+    tokio::spawn(door.serve(handle, watch::channel(false).1));
+    (address, count)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_finds_out_whether_a_website_drops_abandoned_requests() {
+    let check = async |places: usize, drops: bool| {
+        let (site, worked) = queueing_site(places, drops).await;
+        let s = setup_for(world(), Policy::default()).await;
+        s.proxy.remove_replica(0);
+        s.proxy.add_replica(origin(&site), false);
+        let steering = Steering::start(&s.proxy, Settings::default(), Some(&world()), 1);
+        // Twice what it can do, from visitors who wait for 400 ms.
+        let mut visitors = tokio::task::JoinSet::new();
+        for i in 0..places * 50 * 6 {
+            let address = s.address.clone();
+            visitors.spawn(async move {
+                let visit = raw(
+                    &address,
+                    b"GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+                );
+                let _ = timeout(Duration::from_millis(400), visit).await;
+            });
+            if i % places == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+        while visitors.join_next().await.is_some() {}
+        assert_eq!(s.proxy.notices_departures(), drops, "{places} places");
+        drop(steering);
+        let c = s.proxy.counters();
+        assert!(c.hung_up > 50, "{c:?}");
+        if drops {
+            settle(&s.proxy).await;
+            // It may not have been kept busy with requests nobody waited for.
+            assert!(
+                c.answered * 10 > u64::from(worked.load(Relaxed)) * 7,
+                "{c:?}"
+            );
+        }
+    };
+    tokio::join!(
+        check(2, false),
+        check(2, true),
+        check(5, false),
+        check(5, true)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

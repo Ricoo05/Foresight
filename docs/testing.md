@@ -11,6 +11,9 @@ faults. So the checks below come at the code from different directions.
 | The learner against random services whose true speed and size are known | Wrong beliefs about a website |
 | The controller, told nothing, in the same closed loop | Learning that is right on its own but leads to bad decisions |
 | The proxy on real sockets, with clients that vanish, backends that die, and a planner that freezes or panics | Leaks, stuck requests, wrong counts |
+| The whole way from a visitor to a website, in every mix of encryption, with trailers and WebSockets | Faults where the parts meet |
+| The transport compared with a direct connection, 300,000 malformed inputs, 2 GiB each way, and a minute of 760,000 requests | Changed bytes, mixed-up requests, leaks. See [its report](../edge/wire/QA.md) |
+| Seven small websites under ten kinds of trouble, with and without Foresight | Harm done to sites it does not suit |
 | The page in Chromium, Firefox and WebKit, at four widths, by day and night, with an accessibility audit | Broken controls, layout and contrast |
 | 38 small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
 | A soak that pulls every control at random and then expects a return to normal | Leaks of memory, files and state |
@@ -22,6 +25,7 @@ cargo test --release
 CASES=200000 cargo test --release -p foresight-engine
 LOOPS=300 cargo test --release -p foresight-trials
 python3 scripts/plant_bugs.py
+(cd edge && cargo test && python3 mutations.py)
 cargo build --release && python3 scripts/soak.py 60
 cd web && npm ci && npm test && npx playwright install && npm run e2e
 ```
@@ -50,7 +54,6 @@ All are fixed, and each has a test unless noted.
 - Falling back removed extra replicas at the worst moment.
 - The first seconds after a start were judged like any others and caused a needless
   fallback. Predictions now start to count after ten seconds.
-
 - While requests piled up, the learner explained it by a far larger and slower service,
   and limits came far too high. Large changes now need more evidence than small ones.
 - One quiet service in a thousand was judged to be a third of its real size after a run
@@ -63,10 +66,11 @@ All are fixed, and each has a test unless noted.
   mean several people.
 - An answer still being sent after half a second counted as work, so a few downloads or
   event streams could have filled a site's limit.
-
+- Over HTTP/2 the site was never told that the visitor accepts trailers, which gRPC
+  insists on. Found when the transport and the proxy were first tested together.
 - It stopped at once if the part of the program holding its stop signal went away.
 - Out-of-range options were accepted and failed later in confusing ways. They are
-  now refused with a message. Checked by hand.
+  now refused with a message. Checked by hand, except for certificates.
 
 **In the page**
 

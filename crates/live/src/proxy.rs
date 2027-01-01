@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as _, Frame, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
+use tokio::task::AbortHandle;
 
 /// Shown to people who are turned away. It tries again by itself, and a little of
 /// the wait is random so that everybody does not return at once.
@@ -59,7 +60,14 @@ struct Replica {
     extra: bool,
     up: bool,
     draining: bool,
-    inflight: u32,
+    /// Requests inside, oldest first.
+    inside: BTreeSet<u64>,
+    /// Those whose visitors have left, and whose answers are still awaited.
+    abandoned: BTreeSet<u64>,
+    /// Those the service was told to forget. It may still be working on them.
+    cancelled: BTreeSet<u64>,
+    /// When the last ones finished.
+    finished: VecDeque<Micros>,
 }
 
 struct Active {
@@ -72,6 +80,7 @@ struct Active {
     /// Sent to a replica with a free slot, so its time holds no queueing.
     unqueued: bool,
     id: Option<Box<str>>,
+    work: Option<AbortHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +103,44 @@ struct Core {
     failures: VecDeque<(Micros, Box<str>, u64)>,
     next_key: u64,
     counters: Counters,
+    notices: Notices,
+}
+
+/// Whether the service drops a request once its visitor has left. Some do, and then they
+/// must be told. Most carry on regardless, and then only the answer shows when they are
+/// done, so it is awaited. Which kind this is cannot be asked, so it is tried out.
+#[derive(Default)]
+struct Notices {
+    /// Trials in a row that say yes. Two are believed.
+    yes: u32,
+    /// Trials that did not say yes. Each makes the next one larger.
+    no: u32,
+    trial: Option<Trial>,
+}
+
+/// Abandoned requests were cancelled ahead of others in the queue. If those others
+/// finish as if the queue had become shorter, the service noticed.
+struct Trial {
+    replica: u32,
+    ends: Micros,
+    /// The usual time between two finishing.
+    gap: Micros,
+    /// Requests that had enough cancelled ones ahead of them.
+    behind: HashSet<u64>,
+    enough: usize,
+    finished: usize,
+    /// When something last finished, or must have.
+    last: Micros,
+}
+
+impl Notices {
+    fn sure(&self) -> bool {
+        self.yes >= 2
+    }
+
+    fn enough(&self) -> usize {
+        16 << self.no.min(16)
+    }
 }
 
 pub struct Proxy {
@@ -165,6 +212,7 @@ impl Proxy {
                 failures: VecDeque::new(),
                 next_key: 0,
                 counters: Counters::default(),
+                notices: Notices::default(),
             }),
             started: Instant::now(),
             upstream: Upstream::new(upstream),
@@ -212,7 +260,10 @@ impl Proxy {
             extra,
             up: true,
             draining: false,
-            inflight: 0,
+            inside: BTreeSet::new(),
+            abandoned: BTreeSet::new(),
+            cancelled: BTreeSet::new(),
+            finished: VecDeque::new(),
         });
         id
     }
@@ -224,7 +275,7 @@ impl Proxy {
             return true;
         };
         r.draining = true;
-        r.inflight == 0
+        r.inside.is_empty()
     }
 
     pub fn remove_replica(&self, id: u32) {
@@ -243,6 +294,11 @@ impl Proxy {
     /// Whether enough has been seen to plan with.
     pub fn ready(&self) -> bool {
         self.core().estimator.ready()
+    }
+
+    /// Whether the service was found to drop requests whose visitors have left.
+    pub fn notices_departures(&self) -> bool {
+        self.core().notices.sure()
     }
 
     pub fn inflight(&self) -> u32 {
@@ -266,6 +322,7 @@ impl Proxy {
         self.let_streams_go(now);
         let mut core = self.core();
         core.forget_the_gone(now);
+        core.settle_the_trial(now);
         let usual = core.replicas.iter().filter(|r| r.up && !r.extra).count() as u32;
         let extra_ready = core
             .replicas
@@ -354,16 +411,19 @@ impl Proxy {
         };
         let key = ticket.key;
         let (tx, rx) = oneshot::channel();
-        // The work runs on its own, because a backend keeps working on a request
+        // The work runs on its own, because most services keep working on a request
         // after its client has left, and that work still has to be counted.
         let proxy = self.clone();
-        tokio::spawn(async move {
+        let work = tokio::spawn(async move {
             if let Err(Ok(unwanted)) = tx.send(proxy.forward(ticket, visit).await) {
                 let mut body = unwanted.into_body();
                 let drain = async { while let Some(Ok(_)) = body.frame().await {} };
                 let _ = tokio::time::timeout(UPSTREAM_TIMEOUT, drain).await;
             }
         });
+        if let Some(active) = self.core().active.get_mut(&key) {
+            active.work = Some(work.abort_handle());
+        }
         let mut guard = HangUp {
             proxy: &self,
             key,
@@ -475,6 +535,7 @@ impl Proxy {
                 },
             );
         }
+        core.settle_the_trial(now);
         let inside = core.active.len() as u32;
         let refused = match core.gate.admit(attempt > 0, inside) {
             Verdict::Admit => None,
@@ -491,7 +552,7 @@ impl Proxy {
         let choice = (0..core.replicas.len())
             .map(|i| (i + turn) % count)
             .filter(|&i| core.replicas[i].up && !core.replicas[i].draining)
-            .min_by_key(|&i| core.replicas[i].inflight);
+            .min_by_key(|&i| core.replicas[i].inside.len());
         let Some(choice) = choice else {
             core.counters.errors += 1;
             core.client_failed(now, id.as_deref(), key);
@@ -500,10 +561,10 @@ impl Proxy {
         let has_room = core.estimator.entered(now);
         let replica = &mut core.replicas[choice];
         let unqueued = match self.slots_per_replica {
-            Some(slots) => replica.inflight < slots,
+            Some(slots) => replica.inside.len() < slots as usize,
             None => has_room,
         };
-        replica.inflight += 1;
+        replica.inside.insert(key);
         let (replica, site) = (replica.id, replica.site.clone());
         core.active.insert(
             key,
@@ -515,6 +576,7 @@ impl Proxy {
                 replica,
                 unqueued,
                 id,
+                work: None,
             },
         );
         Ok(Ticket { key, site })
@@ -561,10 +623,24 @@ impl Proxy {
             return;
         };
         active.waiting = false;
-        let (waited, id) = (now.saturating_sub(active.since), active.id.take());
+        let (waited, id, replica) = (
+            now.saturating_sub(active.since),
+            active.id.take(),
+            active.replica,
+        );
+        if let Some(r) = core.replicas.iter_mut().find(|r| r.id == replica) {
+            r.abandoned.insert(key);
+        }
         core.counters.hung_up += 1;
         core.estimator.hung_up(now, waited);
         core.client_failed(now, id.as_deref(), key);
+        if core.notices.sure() {
+            core.cancel(key);
+            core.take_out(now, key, false);
+            core.counters.wasted += 1;
+        } else {
+            core.try_cancelling(now, replica);
+        }
     }
 
     /// The backend is done with this request, one way or another.
@@ -576,12 +652,11 @@ impl Proxy {
     fn settle(&self, key: u64, ok: bool, done: bool, took: Option<Micros>) {
         let now = self.now();
         let mut core = self.core();
-        let Some(active) = core.active.remove(&key) else {
+        let Some(active) = core.take_out(now, key, done) else {
             return;
         };
-        core.estimator.left(now, done);
-        if let Some(r) = core.replicas.iter_mut().find(|r| r.id == active.replica) {
-            r.inflight = r.inflight.saturating_sub(1);
+        if done {
+            core.finished(now, key, active.replica);
         }
         if ok {
             // Backends that do not report their own timing are timed from here, but
@@ -613,6 +688,133 @@ impl Proxy {
 }
 
 impl Core {
+    fn take_out(&mut self, now: Micros, key: u64, done: bool) -> Option<Active> {
+        let active = self.active.remove(&key)?;
+        self.estimator.left(now, done);
+        if let Some(r) = self.replicas.iter_mut().find(|r| r.id == active.replica) {
+            r.inside.remove(&key);
+            r.abandoned.remove(&key);
+            r.cancelled.remove(&key);
+        }
+        Some(active)
+    }
+
+    /// Tell the service to forget a request.
+    fn cancel(&mut self, key: u64) {
+        if let Some(work) = self.active.get_mut(&key).and_then(|a| a.work.take()) {
+            work.abort();
+        }
+    }
+
+    fn finished(&mut self, now: Micros, key: u64, replica: u32) {
+        let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) else {
+            return;
+        };
+        r.finished.push_back(now);
+        while r.finished.len() > 1024 || r.finished.front().is_some_and(|t| t + SECOND < now) {
+            r.finished.pop_front();
+        }
+        let Some(trial) = self.notices.trial.as_mut().filter(|t| t.replica == replica) else {
+            return;
+        };
+        trial.last = now;
+        if trial.behind.contains(&key) {
+            trial.finished += usize::from(now <= trial.ends);
+            // Services take requests in turn, so those ahead of it are done.
+            self.let_go(now, replica, key, true);
+        }
+    }
+
+    /// Stop counting the cancelled requests that came before this one.
+    fn let_go(&mut self, now: Micros, replica: u32, before: u64, done: bool) {
+        let Some(r) = self.replicas.iter().find(|r| r.id == replica) else {
+            return;
+        };
+        for key in r.cancelled.range(..before).copied().collect::<Vec<_>>() {
+            self.take_out(now, key, done);
+            self.counters.wasted += 1;
+        }
+    }
+
+    /// Cancel the abandoned requests at a replica, if that will teach something.
+    fn try_cancelling(&mut self, now: Micros, replica: u32) {
+        let enough = self.notices.enough();
+        let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) else {
+            return;
+        };
+        if self.notices.trial.is_some() || r.abandoned.len() < enough || r.finished.len() < 8 {
+            return;
+        }
+        let (mut ahead, mut others, mut behind) = (0, 0, HashSet::new());
+        for key in &r.inside {
+            if r.abandoned.contains(key) {
+                ahead += 1;
+            } else if ahead < enough {
+                others += 1;
+            } else {
+                behind.insert(*key);
+            }
+        }
+        if behind.len() < enough {
+            return;
+        }
+        let gap = now.saturating_sub(r.finished[0]) / r.finished.len() as u64;
+        self.notices.trial = Some(Trial {
+            replica,
+            ends: now + gap * (enough + others) as u64,
+            gap,
+            behind,
+            enough,
+            finished: 0,
+            last: now,
+        });
+        let abandoned = std::mem::take(&mut r.abandoned);
+        for key in &abandoned {
+            self.cancel(*key);
+        }
+        if let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) {
+            r.cancelled = abandoned;
+        }
+    }
+
+    /// The oldest request at a replica, if it was cancelled.
+    fn next_cancelled(&self, replica: u32) -> Option<u64> {
+        let r = self.replicas.iter().find(|r| r.id == replica)?;
+        r.inside
+            .first()
+            .copied()
+            .filter(|k| r.cancelled.contains(k))
+    }
+
+    /// Cancelled requests count until the service must be done with them.
+    fn settle_the_trial(&mut self, now: Micros) {
+        let Some(trial) = &self.notices.trial else {
+            return;
+        };
+        let (replica, gap, mut last) = (trial.replica, trial.gap, trial.last);
+        if now >= trial.ends && trial.finished * 2 >= trial.enough {
+            self.notices.yes += 1;
+            self.notices.trial = None;
+            self.let_go(now, replica, u64::MAX, false);
+            return;
+        }
+        // Nothing tells when they finish while no others are ahead of them.
+        while let Some(key) = self.next_cancelled(replica).filter(|_| last + gap <= now) {
+            last += gap;
+            self.take_out(now, key, true);
+            self.counters.wasted += 1;
+        }
+        let left = self.replicas.iter().find(|r| r.id == replica);
+        let over = left.is_none_or(|r| r.cancelled.is_empty());
+        let trial = self.notices.trial.as_mut().expect("just seen");
+        trial.last = last;
+        if now >= trial.ends && over {
+            self.notices.yes = 0;
+            self.notices.no += 1;
+            self.notices.trial = None;
+        }
+    }
+
     /// Whether a guessed name seems to belong to one visitor. A browser drops its
     /// first request when it asks again, so two that wait at the same time must come
     /// from two visitors, such as colleagues behind one address.

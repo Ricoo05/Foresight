@@ -38,6 +38,8 @@ service, and one extra replica.
 | --- | --- |
 | `crates/engine` | Simulator, estimator, planner and controller. No clock, no network, no threads that affect results. |
 | `crates/live` | The proxy, the demo services, the Wikipedia feed and the control server. |
+| `edge/wire` | The transport: HTTPS, HTTP/2, WebSockets, and noticing at once when somebody leaves. |
+| `edge/testbed` | Seven small websites, ten kinds of trouble and realistic visitors, for comparing with and without Foresight. |
 | `crates/trials` | Runs the engine against simulated outages and compares it with simpler protection. |
 | `web` | The page. The built copy is in `crates/live/ui`, so running needs only Rust. |
 
