@@ -44,9 +44,9 @@ service is watched for 28. Average of six runs:
 
 | | Requests answered | Seconds of near silence |
 | --- | ---: | ---: |
-| No protection | 3% (2 to 3) | 26.4 |
-| Fixed limits | 74% (73 to 76) | 6.4 |
-| Foresight | 83% (81 to 84) | 0.5 |
+| No protection | 3.0% (2.5 to 3.5) | 26.5 |
+| Fixed limits | 74.4% (72.8 to 76.5) | 6.3 |
+| Foresight | 82.7% (81.4 to 84.2) | 0.6 |
 
 **In front of websites it was told nothing about.** Seven small sites go through ten
 kinds of trouble in runs of 30 seconds. Visitors arrive whether or not the site keeps
@@ -54,16 +54,32 @@ up, and some refresh or retry. Foresight starts with the site and has to learn i
 way. These are three of the sites, by percentage of requests answered, alone → through
 Foresight, averaged over two runs:
 
-TABLE
+| | Database site | Mixed pages | Computing site |
+| --- | ---: | ---: | ---: |
+| Calm day | 99 → 99 | 12 → 46 | 62 → 61 |
+| Slowdown at the start | 39 → 59 | 8 → 44 | 56 → 55 |
+| Short slowdown | 54 → 77 | 12 → 45 | 56 → 55 |
+| Long slowdown | 20 → 41 | 11 → 27 | 36 → 34 |
+| Traffic spike | 20 → 43 | 10 → 35 | 40 → 40 |
+| Lasting growth | 19 → 60 | 9 → 35 | 37 → 36 |
+| Copy of the site dies | 71 → 100 | 69 → 90 | 70 → 78 |
+| Deploy | 91 → 100 | 87 → 84 | 90 → 90 |
+| Cold cache | 1 → 35 | 1 → 32 | 45 → 44 |
+| Retry storm | 9 → 28 | 1 → 10 | 33 → 33 |
+
+Every site gets the same visitors. That is too many for the last two even on a calm day,
+when Foresight can only choose which of them to serve.
 
 It helps most when a site with room to spare is knocked over and cannot get up. It does
 not help everywhere:
 
 - The computing site already drops the work of visitors who leave, so it recovers by
-  itself. Foresight needs the first seconds to find that out, which costs it CPULOSS of
-  its answers.
-- In a long slowdown there is too little capacity, and no limit can add any.
-- A site that mixes quick and slow pages lost 3% of its answers during a deploy.
+  itself. Foresight gains nothing there unless a copy dies, and costs it up to 2 points.
+- The mixed site lost 3 points during a deploy.
+- In long slowdowns there is too little capacity, and no limit can add any. Most
+  visitors still get no answer then, and the same goes for retry storms.
+- One of the other sites gets slower the fuller it is. It stayed mostly down either way,
+  with 2% answered on a calm day alone and 15% through Foresight.
 
 [All seven sites](results/real-sites.jsonl) are in the results.
 
@@ -79,7 +95,7 @@ seeds each. The numbers are the percentage of requests answered.
 | Lasting growth | 19.0 | 85.2 | 74.5 | 99.1 | 85.2 | 83.6 |
 | Replica dies | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ |
 | Eager clients | 22.9 | 95.0 | 95.5 | 97.3 | 97.8 | 96.8 |
-| Repeated blips | 22.9 | 89.8 | 91.4 | 91.5 | 92.9 | 91.8 |
+| Repeated blips | 22.9 | 89.8 | 91.4 | 91.5 | 92.9 | 91.7 |
 
 "Adaptive limit" is a limit that shrinks on timeouts and grows when full, the
 self-adjusting kind found in common libraries.
@@ -174,7 +190,7 @@ returns once its predictions are right again.
 - In your own service it sets limits and retry budgets. Adding replicas works only
   in the demo, where it controls them.
 - It predicts from current conditions. It cannot foresee a cause that has not begun.
-- Planning uses up to four CPU cores for about 13 ms, twice a second.
+- Planning uses up to four CPU cores for about 17 ms, twice a second.
 
 ## How it is built and tested
 

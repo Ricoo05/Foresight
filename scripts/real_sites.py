@@ -2,7 +2,7 @@
 """Put seven small websites through ten kinds of trouble, alone and behind Foresight.
 
     cargo build --release && (cd edge && cargo build --release)
-    python3 scripts/real_sites.py            # about 25 minutes, needs Node and Python
+    python3 scripts/real_sites.py            # about 35 minutes, needs Node and Python
     python3 scripts/real_sites.py deploy     # only run this again
     python3 scripts/real_sites.py --table    # only print the stored results
 
