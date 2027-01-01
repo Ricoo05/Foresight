@@ -51,12 +51,18 @@ struct State {
 
 pub struct Steering {
     state: Mutex<State>,
-    fixed: Policy,
+    fixed: Mutex<Policy>,
 }
 
 impl Steering {
-    pub fn start(proxy: &Arc<Proxy>, settings: Settings, normal: &World, seed: u64) -> Arc<Self> {
-        let fixed = Controller::fixed_limits(normal);
+    /// Without a `normal` world, no fixed limits apply until one has been learned.
+    pub fn start(
+        proxy: &Arc<Proxy>,
+        settings: Settings,
+        normal: Option<&World>,
+        seed: u64,
+    ) -> Arc<Self> {
+        let fixed = normal.map_or(Policy::default(), Controller::fixed_limits);
         let steering = Arc::new(Self {
             state: Mutex::new(State {
                 plan: None,
@@ -66,7 +72,7 @@ impl Steering {
                 reason: None,
                 fault: Fault::None,
             }),
-            fixed,
+            fixed: Mutex::new(fixed),
         });
         let controller = Controller::new(settings, fixed, seed);
         let (weak_self, weak_proxy) = (Arc::downgrade(&steering), Arc::downgrade(proxy));
@@ -122,6 +128,15 @@ fn plan_forever(steering: &Weak<Steering>, proxy: &Weak<Proxy>, mut controller: 
         }
         let began = Instant::now();
         let look = proxy.look();
+        if let Some(ordinary) = &look.ordinary {
+            let fixed = Controller::fixed_limits(ordinary);
+            *steering.fixed.lock().unwrap_or_else(|e| e.into_inner()) = fixed;
+            controller.set_fixed(fixed);
+        }
+        if !look.ready {
+            steering.state().last = Instant::now();
+            continue;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| {
             assert!(fault != Fault::Crash, "crashed on request");
             controller.step(look.now, &look.estimate, &look.seen, look.counters.answered)
@@ -171,9 +186,10 @@ fn watch_forever(steering: &Weak<Steering>, proxy: &Weak<Proxy>) {
             state.mode = Mode::Fallback;
             state.reason = Some(Reason::PlannerStopped);
             let extra_replicas = proxy.policy().extra_replicas;
+            let fixed = *steering.fixed.lock().unwrap_or_else(|e| e.into_inner());
             proxy.set_policy(Policy {
                 extra_replicas,
-                ..steering.fixed
+                ..fixed
             });
         }
     }

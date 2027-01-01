@@ -50,6 +50,17 @@ async fn backend(hits: Arc<AtomicU32>) -> (String, tokio::task::AbortHandle) {
                     let path = head.split(' ').nth(1).unwrap_or("/").to_string();
                     let ms = path.trim_start_matches("/wait/").parse().unwrap_or(0);
                     sleep(Duration::from_millis(ms)).await;
+                    if path == "/events" || path == "/download" {
+                        let kind = if path == "/events" { "text/event-stream" } else { "video/mp4" };
+                        let start = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: 40\r\n\r\n");
+                        if stream.write_all(start.as_bytes()).await.is_err() { return }
+                        // Four bytes at a time, two seconds in all.
+                        for _ in 0..10 {
+                            if stream.write_all(b"data").await.is_err() { return }
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                        continue;
+                    }
                     let (status, body) = match path.as_str() {
                         "/fail" => ("500 Broken", head),
                         "/big" => ("200 OK", "x".repeat(3_000_000)),
@@ -438,7 +449,7 @@ async fn break_the_planner(fault: Fault, reason: Reason) {
         max_extra: 0,
         ..Settings::default()
     };
-    let steering = Steering::start(&s.proxy, settings, &world(), 1);
+    let steering = Steering::start(&s.proxy, settings, Some(&world()), 1);
     sleep(Duration::from_millis(1300)).await;
     assert_eq!(steering.mode(), (Mode::Steering, None));
     assert_eq!(s.proxy.policy(), Policy::default());
@@ -459,4 +470,82 @@ async fn break_the_planner(fault: Fault, reason: Reason) {
     });
     back.await.expect("steers again once it works");
     assert_eq!(steering.mode().1, None);
+}
+
+/// Send a request and hang up after a moment.
+async fn give_up(address: &str, bytes: &[u8]) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(bytes).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    drop(stream);
+    sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pressing_refresh_is_a_second_try_but_two_visitors_are_not() {
+    let s = setup(Policy::default()).await;
+    let one = get("/wait/300", "user-agent: one\r\n");
+    let two = get("/wait/300", "user-agent: two\r\n");
+    // The same page again after a good answer is a new visit.
+    raw(&s.address, &one).await;
+    raw(&s.address, &one).await;
+    assert_eq!(settle(&s.proxy).await.arrivals, 2);
+    // The same page at the same time is, too: many people can share an address.
+    tokio::join!(raw(&s.address, &one), raw(&s.address, &one));
+    assert_eq!(settle(&s.proxy).await.arrivals, 4);
+    // Leaving and asking again is a second try, unless it is another browser,
+    // or another page.
+    give_up(&s.address, &one).await;
+    raw(&s.address, &two).await;
+    raw(&s.address, &get("/", "user-agent: one\r\n")).await;
+    assert_eq!(settle(&s.proxy).await.arrivals, 7);
+    raw(&s.address, &one).await;
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.arrivals, c.attempts), (7, 8), "{c:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_and_downloads_do_not_fill_the_service() {
+    let s = setup(Policy {
+        inflight_limit: Some(1),
+        ..Policy::default()
+    })
+    .await;
+    for (path, after) in [("/events", 200), ("/download", 800)] {
+        let address = s.address.clone();
+        let open = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(&get(path, "")).await.unwrap();
+            let mut all = String::new();
+            stream.read_to_string(&mut all).await.unwrap();
+            all
+        });
+        sleep(Duration::from_millis(after)).await;
+        s.proxy.look();
+        assert_eq!(s.proxy.inflight(), 0, "{path} still counts");
+        let other = raw(&s.address, &get("/", "")).await;
+        assert!(other.starts_with("HTTP/1.1 200"), "{path}: {other}");
+        let all = open.await.unwrap();
+        assert!(all.ends_with(&"data".repeat(10)), "{path} was cut: {all}");
+    }
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.answered, c.hung_up), (4, 0), "{c:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_see_a_page_and_programs_see_a_line() {
+    let s = setup(Policy {
+        inflight_limit: Some(0),
+        ..Policy::default()
+    })
+    .await;
+    let person = raw(&s.address, &get("/", "accept: text/html,*/*\r\n")).await;
+    let program = raw(&s.address, &get("/", "accept: */*\r\n")).await;
+    for reply in [&person, &program] {
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        assert!(reply.contains("retry-after: 5") && reply.contains("no-store"));
+    }
+    assert!(person.contains("text/html") && person.contains("<h1>Busy right now</h1>"));
+    assert!(program.contains("text/plain") && !program.contains('<'));
+    assert_eq!(s.hits.load(Relaxed), 0);
 }

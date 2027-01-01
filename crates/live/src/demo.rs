@@ -150,7 +150,7 @@ impl Demo {
             tokio::spawn(lane.clone().scale());
             lanes.push(lane);
         }
-        let steering = Steering::start(&lanes[2].proxy, Settings::default(), &normal, seed);
+        let steering = Steering::start(&lanes[2].proxy, Settings::default(), Some(&normal), seed);
         let demo = Arc::new(Self {
             lanes,
             steering,

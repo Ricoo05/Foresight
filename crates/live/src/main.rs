@@ -12,7 +12,11 @@ Foresight steers a live system away from overload collapse.
     --generated                 use generated traffic instead of Wikipedia's feed
     --seed <n>                  seed for generated traffic and service times
 
-  foresight proxy [options]     protect a service of your own
+  foresight protect <site>...   protect a website of your own, learning as it goes
+    <site>                      such as http://localhost:3000; repeat for each replica
+    --listen <address>          where visitors connect, default 127.0.0.1:8080
+
+  foresight proxy [options]     protect a service you can describe in numbers
     --listen <address>          default 127.0.0.1:8080
     --upstream <host:port>      a replica; repeat for each one
     --slots <n>                 requests one replica handles at once
@@ -81,6 +85,10 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     match args.0.first().map(String::as_str) {
         Some("proxy") => {
             args.0.remove(0);
+            describe(args).await
+        }
+        Some("protect") => {
+            args.0.remove(0);
             protect(args).await
         }
         _ => show(args).await,
@@ -110,7 +118,7 @@ async fn show(mut args: Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
+async fn describe(mut args: Args) -> Result<(), Box<dyn Error>> {
     let listen = args.text("--listen")?.unwrap_or("127.0.0.1:8080".into());
     let mut upstreams = Vec::new();
     while let Some(upstream) = args.text("--upstream")? {
@@ -162,10 +170,62 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("{name} is outside the range Foresight can work with").into());
     }
     let proxy = Proxy::new(world, Policy::default());
+    serve(proxy, upstreams, &listen, Some(world)).await
+}
+
+/// "http://localhost:3000" as "localhost:3000".
+fn site(text: &str) -> Result<String, String> {
+    let wrong = || format!("{text} should look like http://localhost:3000");
+    if text.starts_with("https://") {
+        return Err(format!("{text}: sites over HTTPS are not supported yet"));
+    }
+    let rest = text.strip_prefix("http://").unwrap_or(text);
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let parsed: hyper::http::uri::Authority = rest.parse().map_err(|_| wrong())?;
+    if parsed.host().is_empty() || rest.contains('@') {
+        return Err(wrong());
+    }
+    match parsed.port_u16() {
+        Some(0) => Err(wrong()),
+        Some(_) => Ok(rest.to_string()),
+        // A port that is present but unreadable, such as 99999.
+        None if parsed.as_str().len() != parsed.host().len() => Err(wrong()),
+        None => Ok(format!("{rest}:80")),
+    }
+}
+
+async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
+    let listen = args.text("--listen")?.unwrap_or("127.0.0.1:8080".into());
+    let (options, sites): (Vec<_>, Vec<_>) = args.0.into_iter().partition(|a| a.starts_with('-'));
+    Args(options).done()?;
+    if sites.is_empty() {
+        return Err("which site? For example: foresight protect http://localhost:3000".into());
+    }
+    let sites = sites
+        .iter()
+        .map(|s| site(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if sites.contains(&listen) {
+        return Err(
+            format!("{listen} is the site itself, so visitors need another address").into(),
+        );
+    }
+    let proxy = Proxy::learning(sites.len() as u32);
+    println!("Learning what the site can do. Nothing is limited until that is known.");
+    serve(proxy, sites, &listen, None).await
+}
+
+/// Put the proxy in front of the replicas until told to stop.
+async fn serve(
+    proxy: std::sync::Arc<Proxy>,
+    upstreams: Vec<String>,
+    listen: &str,
+    normal: Option<World>,
+) -> Result<(), Box<dyn Error>> {
     for upstream in upstreams {
         proxy.add_replica(upstream, false);
     }
-    let listener = TcpListener::bind(&listen)
+    let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| format!("{listen}: {e}"))?;
     println!("Listening on http://{}", listener.local_addr()?);
@@ -174,7 +234,7 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
         max_extra: 0,
         ..Settings::default()
     };
-    let steering = Steering::start(&proxy, settings, &world, 1);
+    let steering = Steering::start(&proxy, settings, normal.as_ref(), 1);
     let reporter = tokio::spawn(report(proxy.clone(), steering));
     let (stop, stopping) = watch::channel(false);
     let server = tokio::spawn(proxy.serve(listener, stopping));
@@ -219,5 +279,37 @@ async fn report(proxy: std::sync::Arc<Proxy>, steering: std::sync::Arc<Steering>
             "{who}: {retries}, {limit}{why}. {} inside now.",
             proxy.inflight()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::site;
+
+    #[test]
+    fn sites_are_read_the_way_people_write_them() {
+        for (text, want) in [
+            ("http://localhost:3000", "localhost:3000"),
+            ("http://localhost:3000/", "localhost:3000"),
+            ("localhost:3000", "localhost:3000"),
+            ("http://example.com", "example.com:80"),
+            ("http://[::1]:3000", "[::1]:3000"),
+            ("http://[::1]", "[::1]:80"),
+        ] {
+            assert_eq!(site(text).as_deref(), Ok(want), "{text}");
+        }
+        for bad in [
+            "",
+            "http://",
+            "https://example.com",
+            "http://a b",
+            "http://me:secret@example.com",
+            "http://example.com:99999",
+            "http://example.com:0",
+            "http://example.com/shop",
+            "ftp://example.com",
+        ] {
+            assert!(site(bad).is_err(), "{bad}");
+        }
     }
 }

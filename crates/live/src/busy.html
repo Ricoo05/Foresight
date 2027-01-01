@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Busy right now</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; padding: 24px; box-sizing: border-box; font: 18px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 28px; line-height: 1.2; margin: 0 0 8px; }
+  p { margin: 0; max-width: 34em; }
+</style>
+<h1>Busy right now</h1>
+<p>More people are here than this site can serve at once. This page tries again by itself in <span id="left">a few</span> seconds.</p>
+<noscript><meta http-equiv="refresh" content="8"></noscript>
+<script>
+  let left = 4 + Math.ceil(Math.random() * 8)
+  const tick = () => {
+    document.getElementById('left').textContent = left
+    if (left-- <= 0) location.reload()
+    else setTimeout(tick, 1000)
+  }
+  tick()
+</script>
+</html>
