@@ -154,6 +154,7 @@ pub struct Failure {
 pub enum Event {
     Arrival,
     Served { took: Micros },
+    Answered { waited: Micros },
     HungUp { waited: Micros },
     Retried { attempt: u8, wait: Micros },
     WalkedAway,
@@ -592,6 +593,7 @@ impl Sim {
         a.at_backend = false;
         let was_waiting = std::mem::take(&mut a.client_waiting);
         let (id, number, took) = (a.id, a.number, a.service);
+        let waited = self.now - a.started;
         if finished {
             self.notice(Event::Served { took });
         }
@@ -599,6 +601,7 @@ impl Sim {
             (true, true) => {
                 self.totals.answered += 1;
                 self.bucket.answered += 1;
+                self.notice(Event::Answered { waited });
             }
             (true, false) => {
                 self.totals.wasted += 1;

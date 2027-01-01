@@ -36,6 +36,7 @@ BUGS = [
     ("control.rs", "if elapsed > 2 * CHECK_AFTER {", "if false {", "very late checks still count"),
     ("control.rs", ">= BAD_TO_STOP", ">= 99", "never falls back"),
     ("control.rs", ".all(|bad| !bad)", ".all(|bad| *bad)", "never resumes"),
+    ("estimate.rs", "/ (waits.len() - i) as f64", "/ 20.0", "early leavers count as impatience"),
     ("draw.rs", "u64::from(attempt) << 48", "0", "retries repeat the first attempt's luck"),
 ]
 

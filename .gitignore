@@ -1,7 +1,11 @@
-/target
-node_modules
-/web/dist
-/web/test-results
-/web/playwright-report
-.DS_Store
 *.log
+.DS_Store
+/target
+/web/dist
+/web/playwright-report
+/web/test-results
+node_modules
+node_modules/
+playwright-report/
+target/
+test-results/

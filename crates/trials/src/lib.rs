@@ -161,7 +161,8 @@ pub fn run(
             match event {
                 Event::Arrival => estimator.arrival(at),
                 Event::Served { took } => estimator.served(at, took),
-                Event::HungUp { waited } => estimator.hung_up(waited),
+                Event::Answered { waited } => estimator.answered(at, waited),
+                Event::HungUp { waited } => estimator.hung_up(at, waited),
                 Event::Retried { attempt, wait } => estimator.retried(at, attempt, wait),
                 Event::WalkedAway => estimator.walked_away(at),
             }

@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 
-const MAX_BODY: u64 = 10 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 8_192;
 const MAX_REMEMBERED: usize = 50_000;
 /// A client that has not come back this long after a failure has given up.
@@ -46,7 +45,7 @@ pub struct Counters {
     pub hung_up: u64,
     /// The backend failed or could not be reached.
     pub errors: u64,
-    /// Answers finished for clients who had already left.
+    /// Work finished for clients who had already left.
     pub wasted: u64,
 }
 
@@ -326,9 +325,6 @@ impl Proxy {
     }
 
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
-        if req.body().size_hint().lower() > MAX_BODY {
-            return Ok(refusal(StatusCode::PAYLOAD_TOO_LARGE, "body too large"));
-        }
         let ticket = match self.start(request_id(req.headers())) {
             Ok(ticket) => ticket,
             Err(why) => return Ok(refusal(StatusCode::SERVICE_UNAVAILABLE, why)),
@@ -502,7 +498,7 @@ impl Proxy {
         active.waiting = false;
         let (waited, id) = (now.saturating_sub(active.since), active.id.take());
         core.counters.hung_up += 1;
-        core.estimator.hung_up(waited);
+        core.estimator.hung_up(now, waited);
         core.client_failed(now, id.as_deref(), key);
     }
 
@@ -524,22 +520,20 @@ impl Proxy {
                 core.estimator.served(now, took);
             }
         }
-        match (ok, active.waiting) {
-            (true, true) => {
-                core.counters.answered += 1;
-                if let Some(id) = active.id
-                    && core.clients.get(&id).is_some_and(|c| c.key == key)
-                {
-                    core.clients.remove(&id);
-                }
+        if !active.waiting {
+            core.counters.wasted += 1;
+        } else if ok {
+            core.counters.answered += 1;
+            core.estimator
+                .answered(now, now.saturating_sub(active.since));
+            if let Some(id) = active.id
+                && core.clients.get(&id).is_some_and(|c| c.key == key)
+            {
+                core.clients.remove(&id);
             }
-            (true, false) => core.counters.wasted += 1,
-            (false, waiting) => {
-                core.counters.errors += 1;
-                if waiting {
-                    core.client_failed(now, active.id.as_deref(), key);
-                }
-            }
+        } else {
+            core.counters.errors += 1;
+            core.client_failed(now, active.id.as_deref(), key);
         }
     }
 }
@@ -673,7 +667,7 @@ fn server_timing(headers: &HeaderMap) -> Option<Micros> {
         .split([';', ','])
         .find_map(|part| part.trim().strip_prefix("dur="))?;
     let ms: f64 = value.trim_matches('"').parse().ok()?;
-    (ms.is_finite() && (0.0..3_600_000.0).contains(&ms)).then(|| (ms * MILLI as f64) as Micros)
+    (ms.is_finite() && (0.0..3_600_000.0).contains(&ms)).then_some((ms * MILLI as f64) as Micros)
 }
 
 /// Drop headers that describe one connection and must not be passed on.

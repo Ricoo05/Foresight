@@ -125,11 +125,38 @@ pub fn router(demo: Arc<Demo>, port: u16) -> Router {
         past: Mutex::default(),
     });
     tokio::spawn(app.clone().publish());
-    let files = [(
-        "/",
-        "text/html; charset=utf-8",
-        &include_bytes!("../ui/index.html")[..],
-    )];
+    let files = [
+        (
+            "/",
+            "text/html; charset=utf-8",
+            &include_bytes!("../ui/index.html")[..],
+        ),
+        (
+            "/app.js",
+            "text/javascript; charset=utf-8",
+            include_bytes!("../ui/app.js"),
+        ),
+        (
+            "/app.css",
+            "text/css; charset=utf-8",
+            include_bytes!("../ui/app.css"),
+        ),
+        (
+            "/icon.svg",
+            "image/svg+xml",
+            include_bytes!("../ui/icon.svg"),
+        ),
+        (
+            "/b612-latin-400-normal.woff2",
+            "font/woff2",
+            include_bytes!("../ui/b612-latin-400-normal.woff2"),
+        ),
+        (
+            "/b612-latin-700-normal.woff2",
+            "font/woff2",
+            include_bytes!("../ui/b612-latin-700-normal.woff2"),
+        ),
+    ];
     let mut router = Router::new()
         .route("/api/stream", get(stream_all))
         .route("/api/state", get(latest))

@@ -23,7 +23,10 @@ pub struct Estimator {
     arrivals: VecDeque<u32>,
     slice: u64,
     service: VecDeque<(Micros, Micros)>,
-    patience: VecDeque<Micros>,
+    /// How each recent wait ended: when, how long it was, and whether the client
+    /// gave up (true) or got its answer (false).
+    waits: VecDeque<(Micros, Micros, bool)>,
+    client_timeout: Micros,
     /// What clients did after a failure: the wait before a retry, or nothing.
     outcomes: VecDeque<(Micros, Option<Micros>)>,
     /// Retry numbers seen, kept as (when, number) with larger numbers in front.
@@ -38,7 +41,8 @@ impl Estimator {
             arrivals: VecDeque::from([0]),
             slice: 0,
             service: VecDeque::new(),
-            patience: VecDeque::new(),
+            waits: VecDeque::new(),
+            client_timeout: prior.client_timeout,
             outcomes: VecDeque::new(),
             highest: VecDeque::new(),
         }
@@ -76,8 +80,13 @@ impl Estimator {
     }
 
     /// A client hung up after waiting this long.
-    pub fn hung_up(&mut self, waited: Micros) {
-        push_limited(&mut self.patience, waited, 31);
+    pub fn hung_up(&mut self, now: Micros, waited: Micros) {
+        push_limited(&mut self.waits, (now, waited, true), 4096);
+    }
+
+    /// A client got its answer after waiting this long.
+    pub fn answered(&mut self, now: Micros, waited: Micros) {
+        push_limited(&mut self.waits, (now, waited, false), 4096);
     }
 
     /// A client came back `wait` after attempt number `attempt` failed.
@@ -127,6 +136,12 @@ impl Estimator {
         {
             self.outcomes.pop_front();
         }
+        while self.waits.front().is_some_and(|w| w.0 + 30 * SECOND < now) {
+            self.waits.pop_front();
+        }
+        if let Some(timeout) = self.typical_patience() {
+            self.client_timeout = timeout;
+        }
         let (arrival_rate, arrival_error) = self.arrival_rate(now);
         let (service_mean, cv, service_error) = self.service_time(now);
         let retried: Vec<Micros> = self.outcomes.iter().filter_map(|o| o.1).collect();
@@ -144,7 +159,7 @@ impl Estimator {
                 service_mean,
                 spread: Spread::LogNormal(cv),
                 replicas,
-                client_timeout: self.client_timeout(),
+                client_timeout: self.client_timeout,
                 max_retries: self.max_retries(),
                 retry_chance: chance.clamp(0.0, 1.0),
                 backoff,
@@ -155,13 +170,26 @@ impl Estimator {
         }
     }
 
-    fn client_timeout(&self) -> Micros {
-        if self.patience.len() < 5 {
-            return self.prior.client_timeout;
+    /// How long half of all clients are willing to wait, by the Kaplan-Meier
+    /// method. Clients often leave early for reasons of their own, such as a closed
+    /// tab. Those who waited longer and were answered show that most would not have.
+    /// Returns nothing when too few gave up to tell.
+    fn typical_patience(&self) -> Option<Micros> {
+        if self.waits.iter().filter(|w| w.2).count() < 5 {
+            return None;
         }
-        let mut sorted: Vec<_> = self.patience.iter().copied().collect();
-        sorted.sort_unstable();
-        sorted[sorted.len() / 2].max(MILLI)
+        let mut waits: Vec<(Micros, bool)> = self.waits.iter().map(|w| (w.1, !w.2)).collect();
+        waits.sort_unstable();
+        let mut staying = 1.0;
+        for (i, &(waited, answered)) in waits.iter().enumerate() {
+            if !answered {
+                staying *= 1.0 - 1.0 / (waits.len() - i) as f64;
+                if staying <= 0.5 {
+                    return Some(waited.max(MILLI));
+                }
+            }
+        }
+        None
     }
 
     /// Use the long window, unless the short one shows the rate has moved.

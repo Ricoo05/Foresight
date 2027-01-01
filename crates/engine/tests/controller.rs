@@ -176,7 +176,8 @@ fn estimator_recovers_the_real_settings() {
             match event {
                 Event::Arrival => e.arrival(at),
                 Event::Served { took } => e.served(at, took),
-                Event::HungUp { waited } => e.hung_up(waited),
+                Event::Answered { waited } => e.answered(at, waited),
+                Event::HungUp { waited } => e.hung_up(at, waited),
                 Event::Retried { attempt, wait } => e.retried(at, attempt, wait),
                 Event::WalkedAway => e.walked_away(at),
             }
@@ -211,7 +212,8 @@ fn estimator_survives_silence_and_odd_clocks() {
             match g.below(6) {
                 0 => e.arrival(now),
                 1 => e.served(now, g.below(u64::from(u32::MAX))),
-                2 => e.hung_up(g.below(5) * SECOND),
+                2 if g.below(2) == 0 => e.answered(now, g.below(5) * SECOND),
+                2 => e.hung_up(now, g.below(5) * SECOND),
                 3 => e.retried(now, g.below(256) as u8, g.below(9) * SECOND),
                 4 => e.walked_away(now),
                 _ => {}
@@ -387,4 +389,38 @@ fn a_cold_start_is_not_mistaken_for_bad_predictions() {
             d.check
         );
     }
+}
+
+#[test]
+fn clients_who_leave_early_do_not_make_everyone_look_impatient() {
+    let mut e = Estimator::new(demo());
+    let mut g = Gen(5);
+    // A busy service whose answers take up to 300 ms, and then, all at once, a
+    // crowd that leaves after a few milliseconds. Closed tabs, or a client deploy.
+    for i in 0..1_000 {
+        e.answered(i * 5 * MILLI, g.below(300) * MILLI);
+    }
+    for _ in 0..200 {
+        e.hung_up(5 * SECOND, g.below(20) * MILLI);
+    }
+    assert_eq!(
+        e.estimate(5 * SECOND, 3).world.client_timeout,
+        demo().client_timeout
+    );
+    // Real timeouts are still learned, even among those early leavers.
+    for i in 0..60 {
+        e.hung_up(6 * SECOND + i, 2_500 * MILLI);
+    }
+    for i in 0..400 {
+        e.answered(6 * SECOND + i, 400 * MILLI + g.below(2_000) * MILLI);
+    }
+    assert_eq!(
+        e.estimate(7 * SECOND, 3).world.client_timeout,
+        2_500 * MILLI
+    );
+    // And remembered through the quiet that follows.
+    assert_eq!(
+        e.estimate(90 * SECOND, 3).world.client_timeout,
+        2_500 * MILLI
+    );
 }
