@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/engine", "crates/live", "crates/trials"]
+# A workspace of its own, developed separately for now.
+exclude = ["edge"]
 
 [workspace.package]
 version = "0.1.0"

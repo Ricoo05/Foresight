@@ -114,7 +114,9 @@ fn main() {
 
 fn trace(scenario: &Scenario, seed: u64) {
     let mut steps = Vec::new();
-    let protection = if std::env::var("NO_SCALING").is_ok() {
+    let protection = if std::env::var("UNAIDED").is_ok() {
+        Protection::Unaided
+    } else if std::env::var("NO_SCALING").is_ok() {
         Protection::ForesightNoScaling
     } else {
         Protection::Foresight
@@ -127,7 +129,10 @@ fn trace(scenario: &Scenario, seed: u64) {
         Some(&mut steps),
     );
     for s in &steps {
-        let d = s.decision.as_ref().expect("steering");
+        let (Some(d), Some(w)) = (s.decision.as_ref(), s.world) else {
+            println!("{:>5.1}s learning", s.at);
+            continue;
+        };
         // ALL=1 also lists every option considered whenever the setting changes.
         if d.changed && std::env::var("ALL").is_ok() {
             for f in &d.futures {
@@ -168,7 +173,18 @@ fn trace(scenario: &Scenario, seed: u64) {
             active.cost,
             active.healthy,
             d.check
-                .map(|c| (c.predicted as i32, c.measured as i32, c.bad)),
+                .map(|c| (c.predicted as i32, c.measured as i32, c.bad))
+        );
+        println!(
+            "        believes {}x{} slots, {:.0} ms each, {:.0} a second, patience {:.1} s, retries {} at {:.2} after {} ms",
+            w.replicas,
+            w.slots_per_replica,
+            w.service_mean as f64 / 1e3,
+            w.arrival_rate,
+            w.client_timeout as f64 / 1e6,
+            w.max_retries,
+            w.retry_chance,
+            w.backoff / MILLI
         );
     }
     println!("{score:?}");

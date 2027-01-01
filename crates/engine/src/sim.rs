@@ -153,10 +153,25 @@ pub struct Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Arrival,
-    Served { took: Micros },
-    Answered { waited: Micros },
-    HungUp { waited: Micros },
-    Retried { attempt: u8, wait: Micros },
+    /// The backend took a request in.
+    Entered,
+    /// The backend is no longer working on a request.
+    Left {
+        done: bool,
+    },
+    Served {
+        took: Micros,
+    },
+    Answered {
+        waited: Micros,
+    },
+    HungUp {
+        waited: Micros,
+    },
+    Retried {
+        attempt: u8,
+        wait: Micros,
+    },
     WalkedAway,
 }
 
@@ -573,6 +588,7 @@ impl Sim {
         self.timers
             .push_back((self.now + self.world.client_timeout, index));
         self.queue.push_back(index);
+        self.notice(Event::Entered);
         self.fill_slots();
     }
 
@@ -594,6 +610,7 @@ impl Sim {
         let was_waiting = std::mem::take(&mut a.client_waiting);
         let (id, number, took) = (a.id, a.number, a.service);
         let waited = self.now - a.started;
+        self.notice(Event::Left { done: finished });
         if finished {
             self.notice(Event::Served { took });
         }

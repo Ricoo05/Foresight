@@ -88,14 +88,17 @@ pub enum Protection {
     Foresight,
     /// Foresight without the ability to add replicas.
     ForesightNoScaling,
+    /// The same, but told nothing about the service, as when put before a website.
+    Unaided,
 }
 
-pub const PROTECTIONS: [Protection; 5] = [
+pub const PROTECTIONS: [Protection; 6] = [
     Protection::None,
     Protection::Fixed,
     Protection::Adaptive,
     Protection::Foresight,
     Protection::ForesightNoScaling,
+    Protection::Unaided,
 ];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -117,6 +120,8 @@ pub struct Step {
     pub arrivals: u64,
     pub inflight: u32,
     pub decision: Option<Decision>,
+    /// What the planner believed.
+    pub world: Option<World>,
 }
 
 pub fn run(
@@ -129,6 +134,7 @@ pub fn run(
     const TICK: Micros = SECOND / 2;
     let base = scenario.base;
     let fixed = Controller::fixed_limits(&base);
+    let unaided = protection == Protection::Unaided;
     let start = if matches!(protection, Protection::Fixed | Protection::Adaptive) {
         fixed
     } else {
@@ -136,10 +142,10 @@ pub fn run(
     };
     let steers = matches!(
         protection,
-        Protection::Foresight | Protection::ForesightNoScaling
+        Protection::Foresight | Protection::ForesightNoScaling | Protection::Unaided
     );
     let settings = Settings {
-        max_extra: if protection == Protection::ForesightNoScaling {
+        max_extra: if unaided || protection == Protection::ForesightNoScaling {
             0
         } else {
             settings.max_extra
@@ -148,7 +154,11 @@ pub fn run(
     };
     let mut sim = Sim::new(base, start, seed);
     sim.watch();
-    let mut estimator = Estimator::new(base);
+    let mut estimator = if unaided {
+        Estimator::learning(base.replicas)
+    } else {
+        Estimator::new(base)
+    };
     let mut controller = Controller::new(settings, fixed, seed ^ 0xabcd);
     let mut script = scenario.script.iter().peekable();
     let (mut extra, mut changes, mut fallback) = (0.0, 0, 0.0);
@@ -160,7 +170,13 @@ pub fn run(
         for (at, event) in sim.take_events() {
             match event {
                 Event::Arrival => estimator.arrival(at),
-                Event::Served { took } => estimator.served(at, took),
+                Event::Entered => {
+                    estimator.entered(at);
+                }
+                Event::Left { done } => estimator.left(at, done),
+                // Only a service that reports its own times reveals this one.
+                Event::Served { took } if !unaided => estimator.served(at, took),
+                Event::Served { .. } => {}
                 Event::Answered { waited } => estimator.answered(at, waited),
                 Event::HungUp { waited } => estimator.hung_up(at, waited),
                 Event::Retried { attempt, wait } => estimator.retried(at, attempt, wait),
@@ -168,8 +184,16 @@ pub fn run(
             }
         }
         let mut decision = None;
+        let mut world = None;
         if steers {
             let estimate = estimator.estimate(now, sim.world().replicas);
+            if let Some(usual) = estimator.ordinary() {
+                controller.set_fixed(Controller::fixed_limits(&usual));
+            }
+            if !estimator.ready() {
+                continue;
+            }
+            world = Some(estimate.world);
             let d = controller.step(now, &estimate, &sim.observe(), sim.totals().answered);
             sim.set_policy(d.policy);
             changes += u32::from(d.changed);
@@ -202,6 +226,7 @@ pub fn run(
                 arrivals: t.arrivals - before.arrivals,
                 inflight: sim.inflight(),
                 decision,
+                world,
             });
         }
         while let Some(&&(_, change)) = script.peek().filter(|s| s.0 * SECOND <= now) {

@@ -1,5 +1,6 @@
 //! Learns what the world looks like from what a proxy can see.
 
+use crate::learn::Learner;
 use crate::sim::{MILLI, Micros, SECOND, Spread, World};
 use std::collections::VecDeque;
 
@@ -31,6 +32,10 @@ pub struct Estimator {
     outcomes: VecDeque<(Micros, Option<Micros>)>,
     /// Retry numbers seen, kept as (when, number) with larger numbers in front.
     highest: VecDeque<(Micros, u8)>,
+    /// Present when nobody has said what the service can do.
+    learner: Option<Learner>,
+    /// What the service could do, noted every few seconds.
+    usual: VecDeque<(Micros, World)>,
 }
 
 impl Estimator {
@@ -45,7 +50,60 @@ impl Estimator {
             client_timeout: prior.client_timeout,
             outcomes: VecDeque::new(),
             highest: VecDeque::new(),
+            learner: None,
+            usual: VecDeque::new(),
         }
+    }
+
+    /// For a service nobody has described. Everything is learned by watching, and
+    /// until then a typical website is assumed.
+    pub fn learning(replicas: u32) -> Self {
+        let typical = World {
+            arrival_rate: 1.0,
+            service_mean: 100 * MILLI,
+            spread: Spread::LogNormal(1.0),
+            replicas,
+            slots_per_replica: 8,
+            queue_per_replica: 100_000,
+            client_timeout: 5 * SECOND,
+            max_retries: 2,
+            retry_chance: 0.5,
+            backoff: SECOND,
+            boot_time: 30 * SECOND,
+        };
+        Self {
+            learner: Some(Learner::default()),
+            ..Self::new(typical)
+        }
+    }
+
+    /// A request went in. Returns whether it is likely to be worked on at once.
+    pub fn entered(&mut self, now: Micros) -> bool {
+        self.learner.as_mut().is_none_or(|l| {
+            let room = l.has_room();
+            l.entered(now);
+            room
+        })
+    }
+
+    /// A request is no longer being worked on. `done` is false if it was cut short.
+    pub fn left(&mut self, now: Micros, done: bool) {
+        if let Some(l) = &mut self.learner {
+            l.left(now, done);
+        }
+    }
+
+    /// Whether enough is known to plan with.
+    pub fn ready(&self) -> bool {
+        self.learner.as_ref().is_none_or(Learner::ready)
+    }
+
+    /// The world on an ordinary day: the middle one of those seen in the last ten
+    /// minutes. Returns nothing if the service was described from the start.
+    pub fn ordinary(&self) -> Option<World> {
+        let mut seen: Vec<&World> = self.usual.iter().map(|u| &u.1).collect();
+        seen.sort_by(|a, b| a.capacity(1).total_cmp(&b.capacity(1)));
+        seen.get(seen.len() / 2).map(|w| **w)
     }
 
     fn roll(&mut self, now: Micros) {
@@ -143,7 +201,15 @@ impl Estimator {
             self.client_timeout = timeout;
         }
         let (arrival_rate, arrival_error) = self.arrival_rate(now);
-        let (service_mean, cv, service_error) = self.service_time(now);
+        let (mut service_mean, cv, mut service_error) = self.service_time(now);
+        let mut slots_per_replica = self.prior.slots_per_replica;
+        if let Some(l) = &mut self.learner {
+            l.set_replicas(now, replicas);
+            if let Some(a) = l.ability(now) {
+                (slots_per_replica, service_mean, service_error) =
+                    (a.slots, a.service_mean, a.error);
+            }
+        }
         let retried: Vec<Micros> = self.outcomes.iter().filter_map(|o| o.1).collect();
         // Four imaginary clients who behave as assumed keep early guesses sane.
         let chance = (retried.len() as f64 + 4.0 * self.prior.retry_chance)
@@ -153,9 +219,10 @@ impl Estimator {
         } else {
             self.prior.backoff
         };
-        Estimate {
+        let estimate = Estimate {
             world: World {
                 arrival_rate,
+                slots_per_replica,
                 service_mean,
                 spread: Spread::LogNormal(cv),
                 replicas,
@@ -167,7 +234,12 @@ impl Estimator {
             },
             arrival_error,
             service_error,
+        };
+        let due = self.usual.back().is_none_or(|u| u.0 + 5 * SECOND <= now);
+        if due && self.learner.as_ref().is_some_and(Learner::ready) {
+            push_limited(&mut self.usual, (now, estimate.world), 120);
         }
+        estimate
     }
 
     /// How long half of all clients are willing to wait, by the Kaplan-Meier

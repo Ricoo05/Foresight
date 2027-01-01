@@ -81,6 +81,17 @@ impl Controller {
         }
     }
 
+    /// Change what to fall back to, as more is learned.
+    pub fn set_fixed(&mut self, fixed: Policy) {
+        self.fixed = fixed;
+        if self.mode == Mode::Fallback {
+            self.active = Policy {
+                extra_replicas: self.active.extra_replicas,
+                ..fixed
+            };
+        }
+    }
+
     pub fn active(&self) -> Policy {
         self.active
     }
