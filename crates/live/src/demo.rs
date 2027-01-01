@@ -310,7 +310,8 @@ impl Demo {
             let gap = last.elapsed().as_secs_f64();
             last = Instant::now();
             pace = (pace * (1.0 - gap / 60.0).max(0.0) + 1.0 / 60.0).clamp(4.0, 200.0);
-            owed += USUAL_LOAD / pace * self.controls().traffic;
+            let traffic = self.controls().traffic;
+            owed += USUAL_LOAD / pace * traffic;
             {
                 let mut sites = lock(&self.sites);
                 sites.push((edit.site, last));
@@ -326,6 +327,13 @@ impl Demo {
                 let mut round = self.round.subscribe();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                    // After a reset, of the crowd already on its way only as many come
+                    // as on an ordinary day. Without this the crowd would knock the
+                    // service over again. Without any of them there would be a lull.
+                    let usual = uniform(demo.seed, Purpose::Residual, id, 1) * traffic < 1.0;
+                    if round.has_changed().unwrap_or(false) && !usual {
+                        return;
+                    }
                     round.mark_unchanged();
                     let reads = demo.lanes.iter().map(|lane| demo.read_article(lane, id));
                     tokio::select! {

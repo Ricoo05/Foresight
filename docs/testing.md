@@ -17,7 +17,7 @@ faults. So the checks below come at the code from different directions.
 | The transport compared with a direct connection, 300,000 malformed inputs, 2 GiB each way, and a minute of 760,000 requests | Changed bytes, mixed-up requests, leaks. See [its report](../edge/wire/QA.md) |
 | Seven small websites under ten kinds of trouble, with and without Foresight | Harm done to sites it does not suit |
 | The page in Chromium, Firefox and WebKit, at four widths, by day and night, with an accessibility audit | Broken controls, layout and contrast |
-| 44 small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
+| 48 small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
 | A soak that pulls every control at random and then expects a return to normal | Leaks of memory, files and state |
 
 ## Running them
@@ -85,9 +85,21 @@ All are fixed, and each has a test unless noted.
   six seconds, when Node does that.
 - Over HTTP/2 the site was never told that the visitor accepts trailers, which gRPC
   insists on. Found when the transport and the proxy were first tested together.
+- Replicas were numbered from what was left, so a new one could get the number of one
+  just removed. Late news about the old one then marked the new one as down or idle.
+  Found in an independent review. Numbers are now never used twice.
+- Requests cancelled to find out whether a site drops abandoned work counted as inside
+  for ever if their replica was removed before the answer was known. The demo showed
+  over 200 requests inside an idle service. Found by the soak.
 - It stopped at once if the part of the program holding its stop signal went away.
 - Out-of-range options were accepted and failed later in confusing ways. They are
   now refused with a message. Checked by hand, except for certificates.
+
+**In the demo**
+
+- Readers who were already on their way at a reset still arrived after it. From four
+  times the traffic that was enough to knock the unprotected service over again, for
+  good. Found by the soak. Now only the usual share of them comes.
 
 **In the page**
 

@@ -297,6 +297,99 @@ async fn it_finds_out_whether_a_website_drops_abandoned_requests() {
     );
 }
 
+/// A request to a removed replica ends after another has taken its place. The new one
+/// is still at work, so it must not be taken for idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_answer_does_not_make_a_new_replica_look_idle() {
+    let s = setup(Policy::default()).await;
+    let ask = |path: &'static str| {
+        let address = s.address.clone();
+        tokio::spawn(async move { raw(&address, &get(path, "")).await })
+    };
+    let inside = async |count: u32| {
+        while s.proxy.inflight() != count {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let old = ask("/wait/400");
+    inside(1).await;
+    s.proxy.remove_replica(0);
+    let (upstream, _) = backend(Arc::default()).await;
+    let second = s.proxy.add_replica(origin(&upstream), false);
+    let new = ask("/wait/1200");
+    inside(2).await;
+    assert!(old.await.unwrap().starts_with("HTTP/1.1 200"));
+    inside(1).await;
+    assert!(!s.proxy.drain_replica(second), "it is still working");
+    assert!(new.await.unwrap().starts_with("HTTP/1.1 200"));
+    inside(0).await;
+    assert!(s.proxy.drain_replica(second));
+}
+
+/// An old replica turns out to be dead after another has taken its place, first by a
+/// request that fails and then by a check that gets no answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_bad_news_does_not_take_a_new_replica_down() {
+    // Its queue of connections is full, so that nobody gets through.
+    let full = tokio::net::TcpSocket::new_v4().unwrap();
+    full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = full.listen(1).unwrap();
+    let old = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    while let Ok(stream) = timeout(Duration::from_millis(200), TcpStream::connect(old)).await {
+        waiting.push(stream.unwrap());
+    }
+    for probed in [false, true] {
+        let s = setup(Policy::default()).await;
+        let (upstream, _) = backend(Arc::default()).await;
+        s.proxy.remove_replica(0);
+        let first = s.proxy.add_replica(origin(&old.to_string()), false);
+        if probed {
+            let (every, patience) = (Duration::from_millis(50), Duration::from_millis(600));
+            tokio::spawn(s.proxy.clone().probe(every, patience));
+            sleep(Duration::from_millis(200)).await;
+        } else {
+            let address = s.address.clone();
+            tokio::spawn(async move { raw(&address, &get("/", "")).await });
+            while s.proxy.inflight() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        s.proxy.remove_replica(first);
+        s.proxy.add_replica(origin(&upstream), false);
+        let end = std::time::Instant::now() + Duration::from_secs(if probed { 1 } else { 12 });
+        while std::time::Instant::now() < end && (probed || s.proxy.inflight() > 0) {
+            assert_eq!(s.proxy.serving(), (1, 0), "probed: {probed}");
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(probed || s.proxy.counters().errors == 1, "it never failed");
+        assert_eq!(s.proxy.serving(), (1, 0), "probed: {probed}");
+    }
+}
+
+/// A copy of the site may go away at any moment, also while this is being found out.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_stays_inside_after_a_replica_is_removed() {
+    let check = async |after: u64| {
+        let site = queueing_site(2, &Arc::default()).await;
+        let s = setup(Policy::default()).await;
+        s.proxy.remove_replica(0);
+        let id = s.proxy.add_replica(origin(&site), false);
+        let remove = async {
+            sleep(Duration::from_millis(after)).await;
+            assert!(s.proxy.inflight() > 0);
+            s.proxy.remove_replica(id);
+        };
+        tokio::join!(crowd(&s.address, 2, 2), remove);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while s.proxy.inflight() > 0 && std::time::Instant::now() < end {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(s.proxy.inflight(), 0, "removed after {after} ms");
+    };
+    tokio::join!(check(900), check(1200), check(1500), check(1800));
+}
+
 /// However often the answer was no, it stays within reach of a small site.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_keeps_asking_whether_a_website_drops_abandoned_requests() {

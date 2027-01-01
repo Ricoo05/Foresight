@@ -110,6 +110,8 @@ struct Core {
     shared: HashMap<Box<str>, Micros>,
     failures: VecDeque<(Micros, Box<str>, u64)>,
     next_key: u64,
+    /// Never given out twice, or late news about an old replica would hit a new one.
+    next_replica: u32,
     counters: Counters,
     notices: Notices,
 }
@@ -226,6 +228,7 @@ impl Proxy {
                 shared: HashMap::new(),
                 failures: VecDeque::new(),
                 next_key: 0,
+                next_replica: 0,
                 counters: Counters::default(),
                 notices: Notices::default(),
             }),
@@ -268,7 +271,8 @@ impl Proxy {
 
     pub fn add_replica(&self, site: Site, extra: bool) -> u32 {
         let mut core = self.core();
-        let id = core.replicas.iter().map(|r| r.id + 1).max().unwrap_or(0);
+        let id = core.next_replica;
+        core.next_replica += 1;
         core.replicas.push(Replica {
             id,
             site,
@@ -295,7 +299,11 @@ impl Proxy {
     }
 
     pub fn remove_replica(&self, id: u32) {
-        self.core().replicas.retain(|r| r.id != id);
+        let now = self.now();
+        let mut core = self.core();
+        // Nothing will be heard of the cancelled ones again. The others end by themselves.
+        core.let_go(now, id, u64::MAX, false);
+        core.replicas.retain(|r| r.id != id);
     }
 
     /// Tell the planner which extra replicas are on their way, and when they are due.

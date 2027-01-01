@@ -532,18 +532,22 @@ fn a_hopeless_queue_is_cleared_and_the_door_opens_again() {
     });
     assert!(shut.is_some_and(|steps| steps >= 2), "{shut:?}");
     // It stays shut while the queue drains, and no longer.
+    let slow = World {
+        service_mean: 2 * SECOND,
+        ..TRUE_SIZE
+    };
     let draining = step(TRUE_SIZE, &inside(900, 4), 500);
     assert_eq!(draining.inflight_limit, Some(4));
     for _ in 0..8 {
-        // A few slow ones are left and nobody has been answered yet.
-        let limit = step(TRUE_SIZE, &inside(5, 4), 500).inflight_limit;
+        // Only slow ones are left, so the service still looks slow and no plan helps.
+        let limit = step(slow, &inside(5, 4), 500).inflight_limit;
         assert!(limit.is_none_or(|l| l >= 12), "left at {limit:?}");
     }
     // The same again soon after, as when a service freezes twice.
     step(TRUE_SIZE, &inside(0, 5), 900);
     let again = (0..10).any(|_| step(TRUE_SIZE, &inside(600, 9), 900).inflight_limit == Some(4));
     assert!(again, "the second freeze was not noticed");
-    let limit = step(TRUE_SIZE, &inside(5, 4), 900).inflight_limit;
+    let limit = step(slow, &inside(5, 4), 900).inflight_limit;
     assert!(limit.is_none_or(|l| l >= 12), "left at {limit:?}");
 }
 

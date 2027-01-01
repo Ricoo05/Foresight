@@ -51,10 +51,12 @@ try:
     (memory2, files2), frame = calm()
     print(f"peak: {peak[0]} MB, {peak[1]} open files after {steps} changes")
     print(f"calm after: {memory2} MB, {files2} open files, mode {frame['mode']}")
+    stuck = []
     for name, lane in zip(["none", "fixed", "foresight"], frame["lanes"]):
         share = lane["answered"] / max(lane["arrivals"], 1)
         print(f"  {name}: {share:.1%} answered since the last reset, {lane['inside']} inside")
-        assert share > 0.97 and lane["inside"] < 60, "did not return to normal"
+        if share <= 0.97 or lane["inside"] >= 60: stuck.append(name)
+    assert not stuck, f"did not return to normal: {stuck}"
     assert files2 < files * 1.5 + 50, "files are leaking"
     assert memory2 < 400, "memory is leaking"
     print("ok")

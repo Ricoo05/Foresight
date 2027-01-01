@@ -208,7 +208,7 @@ async fn a_connection_the_site_is_about_to_close_is_not_used() {
         .unwrap();
     // Gives up on connections idle for two seconds, and loses whatever comes just then.
     let origin = tokio::spawn(async move {
-        for number in 0u8.. {
+        for number in 0..10 {
             let (mut conn, _) = listener.accept().await.unwrap();
             tokio::spawn(async move {
                 while let Ok(Ok(_)) = timeout(Duration::from_secs(2), conn.peek(&mut [0])).await {

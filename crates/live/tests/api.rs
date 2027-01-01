@@ -1,8 +1,10 @@
 //! The control server must obey its own page and nobody else.
 
-use foresight::{api, demo::Demo, feed::Source, proxy::Proxy, steer::Steering};
+use foresight::demo::{Change, Demo, USUAL_LOAD};
+use foresight::{api, feed::Source, proxy::Proxy, steer::Steering};
 use foresight_engine::Settings;
 use foresight_engine::draw::{Purpose, uniform};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -237,4 +239,25 @@ async fn the_page_of_a_real_website_cannot_change_anything() {
     assert!(state.contains("\"ready\":false") && !state.contains("controls"));
     let other = send(port, get("evil.example").as_bytes(), 3000).await;
     assert!(other.starts_with("HTTP/1.1 403"), "{other}");
+}
+
+/// Readers who were on their way when everything was put back must not arrive as the
+/// crowd they were, and must not leave a gap either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_brings_back_ordinary_traffic_at_once() {
+    let demo = Demo::start(Source::Generated, 1).await.unwrap();
+    let busy = Change {
+        traffic: Some(4.0),
+        ..Change::default()
+    };
+    demo.change(busy).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let before = demo.lanes[0].tally();
+    demo.reset().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let crowd = before.arrivals.load(Relaxed) as f64 / 6.0;
+    let after = demo.lanes[0].tally().arrivals.load(Relaxed) as f64 / 3.0;
+    assert!(crowd > 1.5 * USUAL_LOAD, "no crowd to begin with: {crowd}");
+    let usual = 0.6 * USUAL_LOAD..1.5 * USUAL_LOAD;
+    assert!(usual.contains(&after), "{after} readers a second");
 }

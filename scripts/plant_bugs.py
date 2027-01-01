@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plant one small bug at a time in the engine and check that a test fails.
+"""Plant one small bug at a time and check that a test fails.
 
 A test suite that passes proves little unless it would also have failed.
 Works on a copy, so the real source is never touched.
@@ -54,12 +54,20 @@ BUGS = [
     ("learn.rs", "if miss.abs() > 3.0 {", "if false {", "a sudden slowdown shows late"),
     ("draw.rs", "u64::from(attempt) << 48", "0", "retries repeat the first attempt's luck"),
 ]
+# Bugs around the engine, each with the test that should notice it. Those tests use real
+# sockets and real time, so they run one after another.
+LIVE = [
+    ("proxy.rs", "let id = core.next_replica;", "let id = core.replicas.iter().map(|r| r.id + 1).max().unwrap_or(0);", "bad news about an old replica hits a new one", "proxy", "late_bad_news"),
+    ("proxy.rs", "core.let_go(now, id, u64::MAX, false);", "let _ = now;", "cancelled requests outlive their replica", "proxy", "nothing_stays_inside"),
+    ("demo.rs", "if round.has_changed().unwrap_or(false) && !usual {", "if false && !usual {", "a crowd survives a reset", "api", "a_reset_brings_back"),
+    ("demo.rs", "if round.has_changed().unwrap_or(false) && !usual {", "if round.has_changed().unwrap_or(false) {", "a reset sends everyone away", "api", "a_reset_brings_back"),
+]
 
 PATIENCE = 180  # seconds, several times what the tests need
 
-def test(copy):
-    """Run the engine's tests. A bug that makes them hang has been noticed too."""
-    run = subprocess.Popen(["cargo", "test", "-q", "-p", "foresight-engine"], cwd=copy, text=True,
+def test(copy, which=("-p", "foresight-engine")):
+    """Run some tests. A bug that makes them hang has been noticed too."""
+    run = subprocess.Popen(["cargo", "test", "-q", *which], cwd=copy, text=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
                            env={**os.environ, "CASES": "2000"})
     try:
@@ -76,29 +84,36 @@ def check(job):
     """Try a share of the bugs in one private copy of the project."""
     number, bugs = job
     results = []
+    if not bugs:
+        return results
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / "src"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("target", ".git", "node_modules", "dist"))
-        healthy = test(copy)
-        if healthy != "MISSED ":
-            sys.exit(f"the tests fail without any planted bug: {healthy}")
-        for file, old, new, what in bugs:
-            path = copy / "crates/engine/src" / file
+        live = len(bugs[0]) > 4
+        scope = {b: ("-p", "foresight", "--test", *b[4:]) if live else ("-p", "foresight-engine") for b in bugs}
+        for which in dict.fromkeys(scope.values()):
+            healthy = test(copy, which)
+            if healthy != "MISSED ":
+                sys.exit(f"the tests fail without any planted bug: {which} {healthy}")
+        for bug in bugs:
+            file, old, new, what = bug[:4]
+            path = copy / "crates" / ("live" if live else "engine") / "src" / file
             source = path.read_text()
             if source.count(old) != 1:
                 results.append((what, f"STALE   (pattern found {source.count(old)} times)"))
                 continue
             path.write_text(source.replace(old, new))
-            results.append((what, test(copy)))
+            results.append((what, test(copy, scope[bug])))
             path.write_text(source)
     return results
 
 def main():
     only = sys.argv[1:]
-    bugs = [b for b in BUGS if not only or any(o in b[3] for o in only)]
-    lanes = min(4, len(bugs))
+    bugs, live = ([b for b in some if not only or any(o in b[3] for o in only)] for some in (BUGS, LIVE))
+    lanes = max(1, min(4, len(bugs)))
     with ThreadPoolExecutor(lanes) as pool:
         results = [r for part in pool.map(check, [(i, bugs[i::lanes]) for i in range(lanes)]) for r in part]
+    results += check((lanes, live))
     for what, result in sorted(results, key=lambda r: r[1]):
         print(result, what)
     missed = [r for r in results if not r[1].startswith("caught")]
