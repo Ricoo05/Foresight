@@ -36,12 +36,14 @@ pub fn summarize(
     let mut latency = vec![];
     let mut max_lag = Duration::ZERO;
     let mut timeouts = 0;
+    let mut paths = std::collections::BTreeMap::new();
     let mut reasons = std::collections::BTreeMap::new();
     for sample in &samples {
         let due = sample.due.as_secs() as usize;
         let done = sample.done.as_secs() as usize;
         buckets.resize_with(buckets.len().max(done + 1), Bucket::default);
         buckets[due].arrivals += 1;
+        *paths.entry(sample.path).or_insert(0usize) += 1;
         *reasons.entry(sample.reason).or_insert(0usize) += 1;
         if sample.reason == "arrival" {
             buckets[due].visits += 1;
@@ -78,7 +80,7 @@ pub fn summarize(
         "site": options.kind.name(), "scenario": options.scenario, "seed": options.seed,
         "seconds": options.seconds, "base_rate": options.rate, "route": route,
         "visits": buckets.iter().map(|b|b.visits).sum::<usize>(),
-        "arrivals": samples.len(), "by_reason": reasons,
+        "arrivals": samples.len(), "by_reason": reasons, "by_path":paths,
         "answers": latency.len(), "refusals": buckets.iter().map(|b|b.refusals).sum::<usize>(),
         "errors": buckets.iter().map(|b|b.errors).sum::<usize>(), "timeouts": timeouts,
         "max_launch_lag_ms": max_lag.as_secs_f64()*1000.0,
@@ -103,6 +105,7 @@ mod tests {
             lag: Duration::from_millis(500),
             outcome: Outcome::Answer,
             reason: "arrival",
+            path: "/",
         };
         let result = summarize(&options, "direct", vec![sample], vec![], Some(1.0));
         assert_eq!(result["p95_ms"], 1125.0);

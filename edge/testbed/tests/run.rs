@@ -48,9 +48,44 @@ fn runs_the_same_schedule_direct_and_proxied() {
                 .map(|name| run[name].as_u64().unwrap())
                 .sum();
             assert_eq!(run["arrivals"], outcomes);
-            assert_eq!(run["true_capacity"][0]["answers_per_second"], 100.0);
-            assert_eq!(run["true_capacity"][1]["service_ms"], 120);
-            assert_eq!(run["true_capacity"][2]["service_ms"], 40);
+            assert_eq!(run["capacity_changes"][0]["answers_per_second"], 100.0);
+            assert_eq!(run["true_capacity"].as_array().unwrap().len(), 2);
+            assert_eq!(run["true_capacity"][0]["requests_per_second"], 100.0);
+            assert_eq!(run["true_capacity"][1]["at_seconds"], 0.5);
+            assert_eq!(run["capacity_changes"][1]["service_ms"], 120);
+            assert_eq!(run["capacity_changes"][2]["service_ms"], 40);
         }
     }
+}
+
+#[test]
+fn two_real_replicas_restart_one_at_a_time() {
+    let result = Command::new(env!("CARGO_BIN_EXE_foresight-testbed"))
+        .args([
+            "run",
+            "--site",
+            "cpu",
+            "--scenario",
+            "deploy",
+            "--seconds",
+            "2",
+            "--rate",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let capacity: Vec<_> = value["capacity_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["requests_per_second"].as_f64().unwrap())
+        .collect();
+    assert_eq!(capacity, [100.0, 50.0, 100.0, 50.0, 100.0]);
+    assert!(value["answers"].as_u64().unwrap() > 0);
 }

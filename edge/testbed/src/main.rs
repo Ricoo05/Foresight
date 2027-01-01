@@ -1,21 +1,25 @@
 #![forbid(unsafe_code)]
 
+mod cpu;
 mod load;
 mod report;
+mod scenarios;
 mod sites;
+mod streams;
+mod tls;
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-use foresight_wire::{BoxError, Upstream, UpstreamOptions};
+use foresight_wire::BoxError;
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
-use sites::{Front, Kind, Replica};
+use scenarios::run;
+use sites::Kind;
 
 const HELP: &str = "foresight-testbed run|compare [options]
-  --site thread-pool|node-db
-  --scenario steady|early-slowdown|short-slowdown
+  --site thread-pool|node-db|cpu|mixed|thrash|streams|https
+  --scenario steady|early-slowdown|short-slowdown|long-slowdown|traffic-spike|lasting-growth
+             replica-dies|deploy|cold-cache|retry-storm
   --seconds N   run length, 1 to 600 (default 30)
   --rate N      mean primary visits per second before waves, 1 to 500 (default 45)
   --seed N      schedule seed (default 1)
@@ -58,12 +62,7 @@ impl Options {
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
                 "--site" => options.kind = Kind::parse(&value)?,
-                "--scenario"
-                    if matches!(
-                        value.as_str(),
-                        "steady" | "early-slowdown" | "short-slowdown"
-                    ) =>
-                {
+                "--scenario" if scenarios::NAMES.contains(&value.as_str()) => {
                     options.scenario = value;
                 }
                 "--scenario" => return Err(format!("unknown scenario {value}").into()),
@@ -80,50 +79,6 @@ impl Options {
         }
         Ok(options)
     }
-}
-
-async fn run(options: &Options, plan: &[load::Arrival], route: &str) -> Result<Value, BoxError> {
-    let client = Upstream::new(UpstreamOptions::default());
-    let mut replica = Replica::launch(options.kind, 0).await?;
-    let initial = sites::Capacity::normal();
-    replica.configure(&client, initial).await?;
-    let front = Front::open(route, replica.target.clone(), &client).await?;
-    let mut capacity = vec![initial.point(0.0)];
-    let start = Instant::now();
-    let controls = async {
-        let mut recovery = None;
-        if matches!(
-            options.scenario.as_str(),
-            "short-slowdown" | "early-slowdown"
-        ) {
-            let length = Duration::from_secs(options.seconds.into());
-            let onset = if options.scenario == "early-slowdown" {
-                (length / 10).min(Duration::from_secs(5))
-            } else {
-                length / 4
-            };
-            for (at, setting) in [
-                (onset, sites::Capacity { ms: 120, ..initial }),
-                (onset + length * 3 / 20, initial),
-            ] {
-                tokio::time::sleep_until(start + at).await;
-                replica.configure(&client, setting).await?;
-                let applied = start.elapsed().as_secs_f64();
-                capacity.push(setting.point(applied));
-                recovery = Some(applied);
-            }
-        }
-        Ok::<_, BoxError>(recovery)
-    };
-    let traffic = load::drive(plan, start, &client, &front.target, options.seconds);
-    let (recovery, samples) = tokio::try_join!(controls, traffic)?;
-    replica.check()?;
-    let name = front.name;
-    front.stop().await?;
-    replica.stop().await?;
-    Ok(report::summarize(
-        options, name, samples, capacity, recovery,
-    ))
 }
 
 async fn execute(options: &Options) -> Result<Value, BoxError> {

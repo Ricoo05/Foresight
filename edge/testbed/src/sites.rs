@@ -1,7 +1,12 @@
+use crate::tls::Bundle;
 use std::{
     fmt, io,
     net::{SocketAddr, TcpListener},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,10 +24,15 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Kind {
     Python,
     Node,
+    Cpu,
+    Mixed,
+    Thrash,
+    Streams,
+    Https,
 }
 
 impl Kind {
@@ -30,6 +40,11 @@ impl Kind {
         match value {
             "thread-pool" => Ok(Self::Python),
             "node-db" => Ok(Self::Node),
+            "https" => Ok(Self::Https),
+            "streams" => Ok(Self::Streams),
+            "thrash" => Ok(Self::Thrash),
+            "mixed" => Ok(Self::Mixed),
+            "cpu" => Ok(Self::Cpu),
             _ => Err(format!("unknown site {value}").into()),
         }
     }
@@ -38,6 +53,11 @@ impl Kind {
         match self {
             Self::Python => "thread-pool",
             Self::Node => "node-db",
+            Self::Https => "https",
+            Self::Streams => "streams",
+            Self::Thrash => "thrash",
+            Self::Mixed => "mixed",
+            Self::Cpu => "cpu",
         }
     }
 }
@@ -60,20 +80,39 @@ pub struct Capacity {
 }
 
 impl Capacity {
-    pub fn normal() -> Self {
+    pub fn normal(kind: Kind) -> Self {
         Self {
-            limit: 4,
+            limit: if kind == Kind::Cpu { 2 } else { 4 },
             ms: 40,
             mode: "ok",
         }
     }
 
-    pub fn point(self, at: f64) -> Value {
+    pub fn point(self, at: f64, kind: Kind, alive: usize) -> Value {
+        let slots = self.limit as usize * alive;
+        let ms = f64::from(self.ms);
+        let base = 1000.0 / ms;
+        let peak = if self.mode != "ok" {
+            0.0
+        } else {
+            match kind {
+                // 79% pages, 20% searches, 1% reports and 0.6 assets/visit.
+                Kind::Mixed => {
+                    base * f64::from(self.limit) * 1.6
+                        / (0.79 + 0.2 * 4.0 + 0.01 * 20.0 + 0.6 / 20.0)
+                }
+                Kind::Thrash => (1..=self.limit)
+                    .map(|n| {
+                        let active = f64::from(n);
+                        base * active / (1.0 + ((active - 1.0) / 2.0).powi(2))
+                    })
+                    .fold(0.0, f64::max),
+                _ => base * f64::from(self.limit),
+            }
+        } * alive as f64;
         json!({
-            "at_seconds": at, "slots": self.limit, "service_ms": self.ms, "mode": self.mode,
-            "answers_per_second": if self.mode == "ok" {
-                1000.0 * self.limit as f64 / self.ms as f64
-            } else { 0.0 }
+            "at_seconds": at, "slots": slots, "service_ms": self.ms, "mode": self.mode,
+            "live_replicas":alive, "answers_per_second":peak, "requests_per_second":peak,
         })
     }
 }
@@ -82,8 +121,9 @@ impl Capacity {
 // boundary. Never accept a hostname that can resolve differently on reuse.
 #[derive(Clone)]
 pub struct Target {
-    site: Site,
     visitor: Option<usize>,
+    sites: Arc<[Site]>,
+    index: Arc<AtomicUsize>,
 }
 
 impl Target {
@@ -105,38 +145,99 @@ impl Target {
         }
     }
 
-    fn local(addr: SocketAddr) -> Result<Self, BoxError> {
+    fn local(addr: SocketAddr, secure: bool) -> Result<Self, BoxError> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(format!("refusing non-loopback or zero-port target {addr}").into());
         }
+        let scheme = if secure { "https" } else { "http" };
         Ok(Self {
-            site: format!("http://{addr}").parse()?,
+            sites: Arc::from([format!("{scheme}://{addr}").parse()?]),
+            index: Arc::default(),
             visitor: None,
         })
     }
 
+    pub fn cluster(replicas: &[Replica]) -> Self {
+        let sites = replicas
+            .iter()
+            .map(|server| server.target.sites[0].clone())
+            .collect();
+        Self {
+            sites,
+            index: Arc::default(),
+            visitor: None,
+        }
+    }
+
+    fn next(&self) -> &Site {
+        &self.sites[self.index.fetch_add(1, Ordering::Relaxed) % self.sites.len()]
+    }
+
+    pub async fn send(
+        &self,
+        client: &Upstream,
+        mut request: Request<Body>,
+    ) -> Result<Response<Body>, BoxError> {
+        let site = self.next();
+        self.identify(&mut request);
+        request
+            .headers_mut()
+            .insert("host", site.host_header().parse()?);
+        Ok(client.send(site, request).await?)
+    }
+
     pub async fn get(&self, client: &Upstream, path: &str) -> Result<Response<Body>, BoxError> {
-        let mut req = Request::get(path)
-            .header("host", self.site.host_header())
-            .body(Empty::<Bytes>::new().map_err(Into::into).boxed_unsync())?;
-        self.identify(&mut req);
-        Ok(client.send(&self.site, req).await?)
+        let req =
+            Request::get(path).body(Empty::<Bytes>::new().map_err(Into::into).boxed_unsync())?;
+        self.send(client, req).await
     }
 }
 
+enum Server {
+    External(Child),
+    Native(JoinHandle<()>),
+}
+
 pub struct Replica {
-    child: Child,
+    server: Option<Server>,
+    pub port: u16,
     pub target: Target,
 }
 
+impl Drop for Replica {
+    fn drop(&mut self) {
+        if let Some(Server::Native(task)) = &self.server {
+            task.abort()
+        }
+    }
+}
+
 impl Replica {
-    pub async fn launch(kind: Kind, port: u16) -> Result<Self, BoxError> {
+    pub fn alive(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub async fn launch(kind: Kind, port: u16, tls: Option<&Bundle>) -> Result<Self, BoxError> {
         let (runtime, flag, code) = match kind {
-            Kind::Python => ("python3", "-c", include_str!("../sites/pool.py")),
-            Kind::Node => ("node", "-e", include_str!("../sites/node.js")),
+            Kind::Cpu => {
+                let (addr, task) = crate::cpu::start(port).await?;
+                return Ok(Self {
+                    port: addr.port(),
+                    server: Some(Server::Native(task)),
+                    target: Target::local(addr, false)?,
+                });
+            }
+            Kind::Python | Kind::Mixed | Kind::Thrash | Kind::Https => {
+                ("python3", "-c", include_str!("../sites/pool.py"))
+            }
+            Kind::Node | Kind::Streams => ("node", "-e", include_str!("../sites/node.js")),
         };
-        let mut child = Command::new(runtime)
-            .args([flag, code, &port.to_string()])
+        let mut command = Command::new(runtime);
+        command.args([flag, code, &port.to_string(), kind.name()]);
+        if let Some(tls) = tls {
+            command.arg(tls.cert.path()).arg(tls.key.path());
+        }
+        let mut child = command
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -154,8 +255,12 @@ impl Replica {
             .trim()
             .parse()
             .map_err(|_| format!("{runtime} site did not report a port"))?;
-        let target = Target::local(([127, 0, 0, 1], port).into())?;
-        Ok(Self { child, target })
+        let target = Target::local(([127, 0, 0, 1], port).into(), kind == Kind::Https)?;
+        Ok(Self {
+            server: Some(Server::External(child)),
+            port,
+            target,
+        })
     }
 
     pub async fn configure(&self, client: &Upstream, state: Capacity) -> Result<(), BoxError> {
@@ -172,11 +277,23 @@ impl Replica {
     }
 
     pub fn check(&mut self) -> Result<(), BoxError> {
-        check(&mut self.child, "site")
+        match &mut self.server {
+            Some(Server::External(child)) => check(child, "site"),
+            Some(Server::Native(task)) if task.is_finished() => Err("CPU site exited early".into()),
+            _ => Ok(()),
+        }
     }
 
-    pub async fn stop(mut self) -> io::Result<()> {
-        self.child.kill().await
+    pub async fn stop(&mut self) -> io::Result<()> {
+        match self.server.take() {
+            Some(Server::External(mut child)) => child.kill().await?,
+            Some(Server::Native(task)) => {
+                task.abort();
+                let _ = task.await;
+            }
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -200,7 +317,12 @@ pub struct Front {
 }
 
 impl Front {
-    pub async fn open(route: &str, site: Target, client: &Upstream) -> Result<Self, BoxError> {
+    pub async fn open(
+        route: &str,
+        site: Target,
+        client: &Upstream,
+        tls: Option<&Bundle>,
+    ) -> Result<Self, BoxError> {
         match route {
             "direct" => Ok(Self {
                 name: "direct",
@@ -209,11 +331,11 @@ impl Front {
             }),
             "passthrough" => {
                 let door = Door::open("127.0.0.1:0", None).await?;
-                let target = Target::local(door.local_addr())?;
+                let target = Target::local(door.local_addr(), false)?;
                 let (stop, rx) = watch::channel(false);
                 let upstream = client.clone();
                 let task = tokio::spawn(door.serve(
-                    move |visit| passthrough(visit, upstream.clone(), site.site.clone()),
+                    move |visit| passthrough(visit, upstream.clone(), site.next().clone()),
                     rx,
                 ));
                 Ok(Self {
@@ -227,18 +349,33 @@ impl Front {
                 let page = TcpListener::bind("127.0.0.1:0")?;
                 let addr = listen.local_addr()?;
                 let page_port = page.local_addr()?.port().to_string();
-                let target = Target::local(addr)?;
+                let target = Target::local(addr, false)?;
                 if !(template.contains("{site}") && template.contains("{listen}")) {
                     return Err("proxy command must include {site} and {listen}".into());
                 }
-                let args = shell_words::split(template)?
-                    .into_iter()
-                    .map(|arg| {
-                        arg.replace("{site}", &format!("http://{}", site.site.authority()))
-                            .replace("{listen}", &addr.to_string())
-                            .replace("{page}", &page_port)
-                    })
-                    .collect::<Vec<_>>();
+                let mut args = vec![];
+                for arg in shell_words::split(template)? {
+                    let mut arg = arg
+                        .replace("{listen}", &addr.to_string())
+                        .replace("{page}", &page_port);
+                    if arg.contains("{ca}") {
+                        let ca = tls.ok_or("{ca} requires the https site")?.ca.path();
+                        arg = arg.replace("{ca}", &ca.to_string_lossy());
+                    }
+                    if arg.contains("{site}") {
+                        for origin in site.sites.iter() {
+                            let scheme = if origin.is_https() { "https" } else { "http" };
+                            args.push(
+                                arg.replace(
+                                    "{site}",
+                                    &format!("{scheme}://{}", origin.authority()),
+                                ),
+                            );
+                        }
+                    } else {
+                        args.push(arg)
+                    }
+                }
                 // Start the program directly so we can reap it on every exit path.
                 drop((listen, page));
                 let mut child = Command::new(&args[0])
@@ -288,8 +425,8 @@ mod tests {
 
     #[tokio::test]
     async fn controls_reach_the_site_even_when_workers_hang() -> Result<(), BoxError> {
-        for kind in [Kind::Python, Kind::Node] {
-            let site = match Replica::launch(kind, 0).await {
+        for kind in [Kind::Python, Kind::Node, Kind::Cpu] {
+            let mut site = match Replica::launch(kind, 0, None).await {
                 Err(error) if error.is::<MissingRuntime>() => {
                     eprintln!("{error}");
                     continue;
@@ -326,10 +463,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_site_needs_its_ephemeral_ca() -> Result<(), BoxError> {
+        let tls = Bundle::new()?;
+        let mut site = match Replica::launch(Kind::Https, 0, Some(&tls)).await {
+            Err(error) if error.is::<MissingRuntime>() => {
+                eprintln!("{error}");
+                return Ok(());
+            }
+            site => site?,
+        };
+        let untrusted = Upstream::new(Default::default());
+        assert!(site.target.get(&untrusted, "/").await.is_err());
+        let client = Upstream::new(foresight_wire::UpstreamOptions {
+            extra_ca: Some(tls.ca.path().to_owned()),
+            ..Default::default()
+        });
+        site.configure(&client, Capacity::normal(Kind::Https))
+            .await?;
+        let front = Front::open("passthrough", site.target.clone(), &client, Some(&tls)).await?;
+        let response = front.target.get(&client, "/").await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.into_body().collect().await?.to_bytes(), "ok\n");
+        front.stop().await?;
+        site.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn refreshes_keep_identity_and_office_visitors_share_it() -> Result<(), BoxError> {
         let door = Door::open("127.0.0.1:0", None).await?;
         let addr = door.local_addr();
-        let target = Target::local(addr)?;
+        let target = Target::local(addr, false)?;
         let (stop, rx) = watch::channel(false);
         let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(door.serve(
@@ -373,10 +537,10 @@ mod tests {
             "[::ffff:192.0.2.1]:80",
             "127.0.0.1:0",
         ] {
-            assert!(Target::local(addr.parse().unwrap()).is_err());
+            assert!(Target::local(addr.parse().unwrap(), false).is_err());
         }
         for addr in ["127.0.0.1:80", "[::1]:80"] {
-            assert!(Target::local(addr.parse().unwrap()).is_ok());
+            assert!(Target::local(addr.parse().unwrap(), false).is_ok());
         }
     }
 }
