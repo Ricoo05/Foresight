@@ -61,6 +61,7 @@ pub struct TlsFiles {
     pub key: PathBuf,
 }
 
+mod connect;
 mod door;
 pub use door::{Door, Visit};
 mod headers;

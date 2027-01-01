@@ -137,3 +137,65 @@ async fn never_retries_after_send_and_reports_timeouts() {
     assert!(!client.reachable(&site).await);
     assert!(matches!(send().await, Err(SendError::Connect(_))));
 }
+
+#[tokio::test]
+async fn connect_deadline_includes_a_stalled_tls_handshake() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("https://{}", origin.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let client = Upstream::new(UpstreamOptions {
+        connect_timeout: Duration::from_millis(75),
+        ..Default::default()
+    });
+    timeout(Duration::from_secs(1), async {
+        assert!(!client.reachable(&site).await);
+        assert!(matches!(
+            client.send(&site, Request::new(empty())).await,
+            Err(SendError::Timeout)
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_frames_and_first_close_cross_the_tunnel() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site: Site = format!("http://{}", origin.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let upstream = Upstream::new(UpstreamOptions::default());
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let addr = door.local_addr();
+    let (stop, rx) = watch::channel(false);
+    let proxy =
+        tokio::spawn(door.serve(move |v| passthrough(v, upstream.clone(), site.clone()), rx));
+    timeout(Duration::from_secs(3),async{
+        for visitor_closes in [true,false] {
+            let mut visitor=TcpStream::connect(addr).await.unwrap();
+            visitor.write_all(b"GET /chat HTTP/1.1\r\nHost: front.test\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
+            let (mut socket,_)=origin.accept().await.unwrap();
+            let req=head(&mut socket).await;
+            assert!(req.contains("upgrade: websocket"));
+            assert!(req.contains("connection: upgrade"));
+            socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x02hi").await.unwrap();
+            let res=head(&mut visitor).await;
+            assert!(res.starts_with("HTTP/1.1 101"));
+            assert!(res.contains("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+            let mut data=[0;4];
+            visitor.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data,b"\x81\x02hi");
+            let masked=b"\x81\x82\x01\x02\x03\x04ik";
+            visitor.write_all(masked).await.unwrap();
+            let mut received=[0;8];
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received,masked);
+            let (closed,mut other)=if visitor_closes{(visitor,socket)}else{(socket,visitor)};
+            drop(closed);
+            assert_eq!(other.read(&mut data).await.unwrap(),0);
+        }
+    }).await.unwrap();
+    stop.send(true).unwrap();
+    proxy.await.unwrap();
+}

@@ -1,38 +1,63 @@
-use crate::{Body, SendError, Site, UpstreamOptions};
+use crate::{Body, SendError, Site, UpstreamOptions, connect::Connector, wants_upgrade};
+use http::uri::PathAndQuery;
 use http::{
     Method, Request, Response, Uri, Version,
-    header::{CONTENT_LENGTH, HeaderValue, TRANSFER_ENCODING},
+    header::{CONTENT_LENGTH, HOST, HeaderValue, TRANSFER_ENCODING},
 };
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::Client,
     rt::{TokioExecutor, TokioTimer},
 };
+use std::sync::Arc;
 use std::{error::Error, time::Duration};
 use tokio::time::timeout;
+use tower_service::Service;
 
 /// Origin connection pool shared by all clones.
 #[derive(Clone)]
-pub struct Upstream {
-    pool: Client<HttpConnector, Body>,
-    options: UpstreamOptions,
+pub struct Upstream(Arc<Result<Pools, String>>);
+
+struct Pools {
+    normal: Client<Connector, Body>,
+    http1: Client<Connector, Body>,
+    probe: Connector,
+    header_timeout: Duration,
+}
+
+fn pool(connector: Connector) -> Client<Connector, Body> {
+    Client::builder(TokioExecutor::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(32)
+        .http1_max_buf_size(64 * 1024)
+        .retry_canceled_requests(false)
+        .build(connector)
+}
+
+fn destination(site: &Site, path: PathAndQuery) -> Result<Uri, SendError> {
+    Uri::builder()
+        .scheme(if site.is_https() { "https" } else { "http" })
+        .authority(site.authority())
+        .path_and_query(path)
+        .build()
+        .map_err(|e| SendError::Broken(e.to_string()))
 }
 
 impl Upstream {
     /// Create a reusable client. An exchange is never retried.
+    /// Invalid CA configuration fails closed and is reported by send.
     pub fn new(options: UpstreamOptions) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(options.connect_timeout));
-        connector.set_nodelay(true);
-        let pool = Client::builder(TokioExecutor::new())
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(32)
-            .http1_max_buf_size(64 * 1024)
-            .retry_canceled_requests(false)
-            .build(connector);
-        Self { pool, options }
+        let pools = Connector::pair(&options)
+            .map(|(auto, h1)| Pools {
+                normal: pool(auto.clone()),
+                http1: pool(h1),
+                probe: auto,
+                header_timeout: options.header_timeout,
+            })
+            .map_err(|e| format!("origin TLS configuration: {e}"));
+        Self(Arc::new(pools))
     }
 
     /// Stream one request to the configured origin, returning on response headers.
@@ -50,12 +75,24 @@ impl Upstream {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
-        *req.uri_mut() = Uri::builder()
-            .scheme(if site.is_https() { "https" } else { "http" })
-            .authority(site.authority())
-            .path_and_query(path)
-            .build()
-            .map_err(|e| SendError::Broken(e.to_string()))?;
+        *req.uri_mut() = destination(site, path)?;
+        let pools = self
+            .0
+            .as_ref()
+            .as_ref()
+            .map_err(|e| SendError::Connect(e.clone()))?;
+        // HTTP/2 derives :authority from the connection URI. A preserved
+        // virtual host must never change where we dial or which name we verify.
+        let virtual_host = site.is_https()
+            && req
+                .headers()
+                .get(HOST)
+                .is_some_and(|host| host.as_bytes() != site.host_header().as_bytes());
+        let client = if wants_upgrade(&req) || virtual_host {
+            &pools.http1
+        } else {
+            &pools.normal
+        };
         *req.version_mut() = Version::HTTP_11;
         // Hyper assumes an unknown-length GET or HEAD has no body without explicit framing.
         if !req.body().is_end_stream()
@@ -65,7 +102,7 @@ impl Upstream {
             req.headers_mut()
                 .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         }
-        let response = timeout(self.options.header_timeout, self.pool.request(req))
+        let response = timeout(pools.header_timeout, client.request(req))
             .await
             .map_err(|_| SendError::Timeout)?
             .map_err(send_error)?;
@@ -74,15 +111,13 @@ impl Upstream {
 
     /// Connect without submitting an application request.
     pub async fn reachable(&self, site: &Site) -> bool {
-        !site.is_https()
-            && matches!(
-                timeout(
-                    self.options.connect_timeout,
-                    tokio::net::TcpStream::connect(site.authority())
-                )
-                .await,
-                Ok(Ok(_))
-            )
+        let Ok(pools) = self.0.as_ref() else {
+            return false;
+        };
+        let Ok(uri) = destination(site, PathAndQuery::from_static("/")) else {
+            return false;
+        };
+        pools.probe.clone().call(uri).await.is_ok()
     }
 }
 
