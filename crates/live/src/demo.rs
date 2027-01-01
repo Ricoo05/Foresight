@@ -146,7 +146,7 @@ impl Demo {
                     .clone()
                     .serve(listener, watch::channel(false).1.clone()),
             );
-            tokio::spawn(proxy.probe());
+            tokio::spawn(proxy.probe(Duration::from_millis(250), Duration::from_millis(500)));
             tokio::spawn(lane.clone().scale());
             lanes.push(lane);
         }
@@ -281,6 +281,11 @@ impl Demo {
             lane.set_replicas(|| self.controls().replicas).await?;
         }
         Ok(())
+    }
+
+    /// How often everything has been put back.
+    pub fn resets(&self) -> u64 {
+        *self.round.borrow()
     }
 
     /// Edits in the last ten seconds and the busiest sites among them.

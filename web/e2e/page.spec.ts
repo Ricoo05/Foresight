@@ -96,7 +96,11 @@ test('every control answers at once, sends while it moves, and ends where it was
 })
 
 test('a refused change goes back and says why', async ({ page }) => {
-  await page.route('**/api/controls', (route) => route.fulfill({ status: 400, body: 'no' }))
+  // Slow enough to see the choice held before it is refused.
+  await page.route('**/api/controls', async (route) => {
+    await new Promise((done) => setTimeout(done, 500))
+    await route.fulfill({ status: 400, body: 'no' })
+  })
   await page.getByRole('radio', { name: 'Crashing' }).check()
   await expect(page.locator('.problem')).toContainText('not accepted')
   await expect(page.getByRole('radio', { name: 'Working' })).toBeChecked()

@@ -4,7 +4,7 @@
 A test suite that passes proves little unless it would also have failed.
 Works on a copy, so the real source is never touched.
 """
-import os, pathlib, shutil, subprocess, sys, tempfile
+import os, pathlib, shutil, signal, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -32,14 +32,39 @@ BUGS = [
     ("plan.rs", "* correction) as Micros", "/ correction) as Micros", "rounding in the small copy is made worse"),
     ("plan.rs", "outcomes.sort_by_key(|o| o.0);", "", "results land on the wrong option"),
     ("plan.rs", "works(tail, 0.85)", "works(tail, 0.0)", "every future counts as healthy"),
-    ("control.rs", "extra_replicas: self.active.extra_replicas,", "", "standing down removes replicas"),
+    ("control.rs", "extra_replicas: self.active.extra_replicas,\n            ..self.fixed", "..self.fixed", "standing down removes replicas"),
     ("control.rs", "as f64 * rate;", "as f64;", "late checks are not scaled"),
     ("control.rs", "if elapsed > 2 * CHECK_AFTER {", "if false {", "very late checks still count"),
     ("control.rs", ">= BAD_TO_STOP", ">= 99", "never falls back"),
     ("control.rs", ".all(|bad| !bad)", ".all(|bad| *bad)", "never resumes"),
     ("estimate.rs", "/ (waits.len() - i) as f64", "/ 20.0", "early leavers count as impatience"),
+    ("learn.rs", "if until == end {", "if until >= now {", "slices are judged at the wrong moments"),
+    ("learn.rs", "self.inside.min(k.saturating_mul(self.replicas))", "self.inside", "every size explains the same"),
+    ("learn.rs", "self.score[step] -= usual.min(change);", "self.score[step] -= usual;", "one odd moment rules out the truth"),
+    ("learn.rs", "if self.score[tried] >= top - BELIEVABLE {", "if true {", "struggling teaches nothing"),
+    ("learn.rs", "f64::from(k) >= 2.0 * self.peak", "f64::from(k) >= 0.3 * self.peak", "a quiet service is underrated"),
+    ("learn.rs", "self.done >= 50", "self.done >= 5", "too eager to plan"),
+    ("learn.rs", ">= 10 * SECOND", ">= SECOND", "plans before the first ten seconds are over"),
+    ("learn.rs", "if miss.abs() > 3.0 {", "if false {", "a sudden slowdown shows late"),
     ("draw.rs", "u64::from(attempt) << 48", "0", "retries repeat the first attempt's luck"),
 ]
+
+PATIENCE = 180  # seconds, several times what the tests need
+
+def test(copy):
+    """Run the engine's tests. A bug that makes them hang has been noticed too."""
+    run = subprocess.Popen(["cargo", "test", "-q", "-p", "foresight-engine"], cwd=copy, text=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+                           env={**os.environ, "CASES": "2000"})
+    try:
+        errors = run.communicate(timeout=PATIENCE)[1]
+    except subprocess.TimeoutExpired:
+        os.killpg(run.pid, signal.SIGKILL)
+        run.wait()
+        return "caught, by hanging"
+    if "could not compile" in errors:
+        return "BROKEN "
+    return "caught " if run.returncode else "MISSED "
 
 def check(job):
     """Try a share of the bugs in one private copy of the project."""
@@ -48,6 +73,9 @@ def check(job):
     with tempfile.TemporaryDirectory() as tmp:
         copy = pathlib.Path(tmp) / "src"
         shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("target", ".git", "node_modules", "dist"))
+        healthy = test(copy)
+        if healthy != "MISSED ":
+            sys.exit(f"the tests fail without any planted bug: {healthy}")
         for file, old, new, what in bugs:
             path = copy / "crates/engine/src" / file
             source = path.read_text()
@@ -55,11 +83,8 @@ def check(job):
                 results.append((what, f"STALE   (pattern found {source.count(old)} times)"))
                 continue
             path.write_text(source.replace(old, new))
-            run = subprocess.run(["cargo", "test", "-q", "-p", "foresight-engine"], cwd=copy,
-                                 capture_output=True, text=True, env={**os.environ, "CASES": "2000"})
+            results.append((what, test(copy)))
             path.write_text(source)
-            broken = "could not compile" in run.stderr
-            results.append((what, "BROKEN " if broken else "caught " if run.returncode else "MISSED "))
     return results
 
 def main():

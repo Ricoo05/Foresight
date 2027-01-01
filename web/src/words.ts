@@ -1,6 +1,6 @@
 // Every sentence the page writes for itself.
 
-import type { Controls, Frame, Future, LaneState, Note, Plan, Policy } from './data'
+import { steered, type Controls, type Frame, type Future, type LaneState, type Note, type Plan, type Policy } from './data'
 
 export const isOpen = (p: Policy) => p.retry_percent === null && p.inflight_limit === null && p.extra_replicas === 0
 
@@ -40,7 +40,12 @@ export interface Decision {
 }
 
 export function decision(frame: Frame, plan: Plan | null): Decision {
-  const policy = frame.lanes[2]?.policy
+  const lane = frame.lanes[steered(frame)]
+  const policy = lane?.policy
+  if (frame.site && lane && lane.up === 0)
+    return { headline: 'Your website cannot be reached', detail: `Nothing accepts connections at ${frame.site.at.join(' or ')}. Foresight looks again every second.`, tone: 'fallback' }
+  if (frame.site && !frame.site.ready)
+    return { headline: 'Learning your website', detail: 'Every request goes straight through until at least 50 have been answered over 10 seconds.', tone: 'calm' }
   if (frame.mode === 'fallback') {
     const why = {
       predictions_wrong: 'Its predictions missed too often, so Foresight stepped aside. It returns after six good ones in a row.',
@@ -129,6 +134,15 @@ function controlsText(from: Controls, to: Controls): string {
   if (from.source !== to.source) parts.push(to.source === 'wikipedia' ? 'Wikipedia traffic chosen' : 'generated traffic chosen')
   if (from.planner !== to.planner) parts.push({ none: 'the planner was repaired', freeze: 'the planner was frozen', crash: 'the planner was made to crash' }[to.planner])
   return `${capital(join(parts) || 'controls unchanged')}.`
+}
+
+/** Part of a whole, never rounded up to everything. */
+export const percent = (part: number, whole: number) => (whole > 0 ? `${Math.floor((part / whole) * 1000) / 10}%` : 'none yet')
+
+/** A length of time given in microseconds. */
+export function duration(micros: number): string {
+  const ms = micros / 1000
+  return ms < 10 ? `${Number(ms.toFixed(1))} ms` : ms < 1000 ? `${Math.round(ms)} ms` : `${Number((ms / 1000).toFixed(1))} s`
 }
 
 export const times = (x: number) => `${Number(x.toFixed(1))}×`

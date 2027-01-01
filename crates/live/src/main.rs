@@ -1,6 +1,7 @@
-use foresight::{api, demo::Demo, feed::Source, proxy::Proxy, steer::Steering};
+use foresight::{api, api::Site, demo::Demo, feed::Source, proxy::Proxy, steer::Steering};
 use foresight_engine::{MILLI, Mode, Policy, SECOND, Settings, Spread, World};
 use std::error::Error;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -15,6 +16,7 @@ Foresight steers a live system away from overload collapse.
   foresight protect <site>...   protect a website of your own, learning as it goes
     <site>                      such as http://localhost:3000; repeat for each replica
     --listen <address>          where visitors connect, default 127.0.0.1:8080
+    --port <n>                  its live page, on this computer only, default 7070
 
   foresight proxy [options]     protect a service you can describe in numbers
     --listen <address>          default 127.0.0.1:8080
@@ -170,7 +172,7 @@ async fn describe(mut args: Args) -> Result<(), Box<dyn Error>> {
         return Err(format!("{name} is outside the range Foresight can work with").into());
     }
     let proxy = Proxy::new(world, Policy::default());
-    serve(proxy, upstreams, &listen, Some(world)).await
+    serve(proxy, upstreams, &listen, Some(world), None).await
 }
 
 /// "http://localhost:3000" as "localhost:3000".
@@ -196,11 +198,13 @@ fn site(text: &str) -> Result<String, String> {
 
 async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
     let listen = args.text("--listen")?.unwrap_or("127.0.0.1:8080".into());
+    let port = args.number("--port")?.unwrap_or(7070);
     let (options, sites): (Vec<_>, Vec<_>) = args.0.into_iter().partition(|a| a.starts_with('-'));
     Args(options).done()?;
     if sites.is_empty() {
         return Err("which site? For example: foresight protect http://localhost:3000".into());
     }
+    let names = sites.clone();
     let sites = sites
         .iter()
         .map(|s| site(s))
@@ -212,7 +216,7 @@ async fn protect(mut args: Args) -> Result<(), Box<dyn Error>> {
     }
     let proxy = Proxy::learning(sites.len() as u32);
     println!("Learning what the site can do. Nothing is limited until that is known.");
-    serve(proxy, sites, &listen, None).await
+    serve(proxy, sites, &listen, None, Some((port, names))).await
 }
 
 /// Put the proxy in front of the replicas until told to stop.
@@ -221,6 +225,7 @@ async fn serve(
     upstreams: Vec<String>,
     listen: &str,
     normal: Option<World>,
+    page: Option<(u16, Vec<String>)>,
 ) -> Result<(), Box<dyn Error>> {
     for upstream in upstreams {
         proxy.add_replica(upstream, false);
@@ -228,13 +233,38 @@ async fn serve(
     let listener = TcpListener::bind(listen)
         .await
         .map_err(|e| format!("{listen}: {e}"))?;
-    println!("Listening on http://{}", listener.local_addr()?);
-    tokio::spawn(proxy.clone().probe());
+    let address = listener.local_addr()?;
+    // Both addresses must be free before anything starts.
+    let page = match page {
+        Some((port, names)) => {
+            let page = TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map_err(|e| format!("the page's port {port}: {e}, choose another with --port"))?;
+            Some((page, names))
+        }
+        None => None,
+    };
+    println!("Listening on http://{address}");
+    // An overloaded site can be slow to accept a connection without being gone.
+    let (every, patience) = (Duration::from_secs(1), Duration::from_secs(3));
+    tokio::spawn(proxy.clone().probe(every, patience));
     let settings = Settings {
         max_extra: 0,
         ..Settings::default()
     };
     let steering = Steering::start(&proxy, settings, normal.as_ref(), 1);
+    if let Some((listener, names)) = page {
+        let port = listener.local_addr()?.port();
+        let site = Site {
+            proxy: proxy.clone(),
+            steering: steering.clone(),
+            at: names,
+            listen: address.to_string(),
+        };
+        println!("Watch it at http://127.0.0.1:{port}");
+        let router = api::site_router(site, port);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+    }
     let reporter = tokio::spawn(report(proxy.clone(), steering));
     let (stop, stopping) = watch::channel(false);
     let server = tokio::spawn(proxy.serve(listener, stopping));

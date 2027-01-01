@@ -347,7 +347,11 @@ async fn every_request_is_accounted_for_under_chaos() {
     .await;
     let (second, _b) = backend(Arc::default()).await;
     let second = s.proxy.add_replica(second, true);
-    tokio::spawn(s.proxy.clone().probe());
+    tokio::spawn(
+        s.proxy
+            .clone()
+            .probe(Duration::from_millis(250), Duration::from_millis(500)),
+    );
     let tasks: Vec<_> = (0..1500u64)
         .map(|i| {
             let address = s.address.clone();
@@ -490,18 +494,32 @@ async fn pressing_refresh_is_a_second_try_but_two_visitors_are_not() {
     raw(&s.address, &one).await;
     raw(&s.address, &one).await;
     assert_eq!(settle(&s.proxy).await.arrivals, 2);
-    // The same page at the same time is, too: many people can share an address.
-    tokio::join!(raw(&s.address, &one), raw(&s.address, &one));
-    assert_eq!(settle(&s.proxy).await.arrivals, 4);
     // Leaving and asking again is a second try, unless it is another browser,
     // or another page.
     give_up(&s.address, &one).await;
     raw(&s.address, &two).await;
     raw(&s.address, &get("/", "user-agent: one\r\n")).await;
-    assert_eq!(settle(&s.proxy).await.arrivals, 7);
+    assert_eq!(settle(&s.proxy).await.arrivals, 5);
     raw(&s.address, &one).await;
     let c = settle(&s.proxy).await;
-    assert_eq!((c.arrivals, c.attempts), (7, 8), "{c:?}");
+    assert_eq!((c.arrivals, c.attempts), (5, 6), "{c:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn colleagues_behind_one_address_are_not_one_person_pressing_refresh() {
+    let s = setup(Policy::default()).await;
+    let page = get("/wait/300", "");
+    tokio::join!(raw(&s.address, &page), raw(&s.address, &page));
+    for _ in 0..3 {
+        give_up(&s.address, &page).await;
+    }
+    assert_eq!(settle(&s.proxy).await.arrivals, 5);
+    // A program that names its requests is still believed.
+    let named = get("/wait/300", "x-request-id: a\r\n");
+    give_up(&s.address, &named).await;
+    raw(&s.address, &named).await;
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.arrivals, c.attempts), (6, 7), "{c:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

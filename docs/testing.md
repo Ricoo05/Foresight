@@ -8,9 +8,11 @@ faults. So the checks below come at the code from different directions.
 | A second simulator, written separately and far simpler, must agree exactly with the fast one on random systems | Mistakes in the simulator |
 | Laws that hold for every system, such as "each request ends exactly once" | Lost or double-counted requests |
 | The controller run in a closed loop against 300 random systems and outages | Unstable or harmful decisions |
+| The learner against random services whose true speed and size are known | Wrong beliefs about a website |
+| The controller, told nothing, in the same closed loop | Learning that is right on its own but leads to bad decisions |
 | The proxy on real sockets, with clients that vanish, backends that die, and a planner that freezes or panics | Leaks, stuck requests, wrong counts |
 | The page in Chromium, Firefox and WebKit, at four widths, by day and night, with an accessibility audit | Broken controls, layout and contrast |
-| @PLANTS@ small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
+| 38 small bugs planted one at a time, each of which must make a test fail | Gaps in the tests themselves |
 | A soak that pulls every control at random and then expects a return to normal | Leaks of memory, files and state |
 
 ## Running them
@@ -49,7 +51,18 @@ All are fixed, and each has a test unless noted.
 - The first seconds after a start were judged like any others and caused a needless
   fallback. Predictions now start to count after ten seconds.
 
+- While requests piled up, the learner explained it by a far larger and slower service,
+  and limits came far too high. Large changes now need more evidence than small ones.
+- One quiet service in a thousand was judged to be a third of its real size after a run
+  of bad luck. Found by running the learner's tests on a thousand random services.
+
 **In the proxy**
+
+- Visitors behind one address with the same browser were taken for one person pressing
+  refresh, so new visitors were counted as retries. Two requests waiting at once now
+  mean several people.
+- An answer still being sent after half a second counted as work, so a few downloads or
+  event streams could have filled a site's limit.
 
 - It stopped at once if the part of the program holding its stop signal went away.
 - Out-of-range options were accepted and failed later in confusing ways. They are
@@ -62,5 +75,8 @@ All are fixed, and each has a test unless noted.
 
 **In the tests**
 
+- One planted bug made the learner loop for ever, and the script waited with it. It now
+  has a time limit.
+- A browser test looked for a refused choice after the page had already put it back.
 - Planted bugs first showed three gaps: retry counts that expire, the spread of
   service times, and capacity in the scaled-down copy. Each now has a test.

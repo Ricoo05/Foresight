@@ -1,8 +1,9 @@
 import { useEffect, useReducer, useState } from 'preact/hooks'
-import { connect, Store, type Frame, type Plan } from './data'
+import { connect, isDemo, Store, type DemoFrame, type Frame, type Plan } from './data'
 import { Desk } from './desk'
 import { Fan } from './fan'
 import { Key, Lanes } from './lanes'
+import { SiteFacts } from './site'
 import { ago, decision, noteText, outcome, policyName, siteName } from './words'
 
 function useTheme(): [string, () => void] {
@@ -20,7 +21,12 @@ function useTheme(): [string, () => void] {
   return [theme, flip]
 }
 
-function Feed({ frame }: { frame: Frame }) {
+function Subject({ frame }: { frame: Frame }) {
+  if (isDemo(frame)) return <Feed frame={frame} />
+  return <p class="feed">Protecting {frame.site?.at.join(', ')}</p>
+}
+
+function Feed({ frame }: { frame: DemoFrame }) {
   const pace = Math.round(frame.edits / 10)
   if (frame.source === 'generated') {
     const missing = frame.controls.source === 'wikipedia'
@@ -93,7 +99,7 @@ export function App() {
     <div class={`page ${link}`}>
       <header class="top">
         <h1>Foresight</h1>
-        {frame ? <Feed frame={frame} /> : <p class="feed" />}
+        {frame ? <Subject frame={frame} /> : <p class="feed" />}
         <button type="button" class="plain" onClick={flip}>
           {theme === 'day' ? 'Night colours' : 'Day colours'}
         </button>
@@ -116,11 +122,11 @@ export function App() {
             <Key marks={[['thin', 'Arriving'], ['thick', 'Answered'], ['ring', "Foresight's prediction, one second earlier"], ['faint', 'Other futures']]} />
           </section>
           <div class="side">
-            <Desk frame={frame} disabled={link !== 'live'} />
+            {isDemo(frame) ? <Desk frame={frame} disabled={link !== 'live'} /> : <SiteFacts frame={frame} plan={plan} />}
             <section class="log" aria-labelledby="log-title">
               <h2 id="log-title">What happened</h2>
               {store.notes.length === 0 ? (
-                <p>Nothing yet. Slow the database and watch.</p>
+                <p>{isDemo(frame) ? 'Nothing yet. Slow the database and watch.' : 'Nothing yet. Every change Foresight makes is listed here.'}</p>
               ) : (
                 <ol>
                   {store.notes.toReversed().slice(0, 9).map((n) => (
@@ -133,7 +139,7 @@ export function App() {
               )}
             </section>
           </div>
-          <Lanes store={store} frame={frame} />
+          {isDemo(frame) && <Lanes store={store} frame={frame} />}
           {plan && <Options plan={plan} picked={chosen} pick={(i) => pick(i === null ? null : policyName(plan.futures[i]!.policy))} />}
         </main>
       )}

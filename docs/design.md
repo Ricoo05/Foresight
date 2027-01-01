@@ -44,6 +44,34 @@ service, and one extra replica.
 The simulator and the proxy use the same `Gate` code to admit or refuse a
 request, so a limit means the same in both.
 
+## Learning a website nobody described
+
+`foresight protect` is given an address and nothing else. All it can see is how many
+requests are inside and when each one leaves.
+
+If a site can work on `k` requests at once, requests finish at a pace in proportion to
+`min(inside, k)`. So 27 sizes, from 1 to 8,192 for each copy of the site, are tried at the
+same time. Every half second each one foretells how many requests will finish, and is
+scored on how close it came. The time per request follows from the size.
+
+Three choices matter:
+
+- **A quiet site says little.** While there is room to spare, every large size predicts
+  equally well. Until the site has been seen to struggle, it is assumed to manage twice
+  what it has already done.
+- **Small changes are likelier than huge ones.** When requests pile up, the site may have
+  become a little slower, or may have been enormous and very slow all along. An
+  explanation pays more the larger the change it needs.
+- **Retries are guessed with care.** Without request ids, the same page asked for by the
+  same browser at the same address after a failure is taken for a refresh. Two such
+  requests waiting at once mean several people, and then the guess is dropped.
+
+Answers that are still being sent after half a second, and event streams, stop counting
+as work, because their pace is the visitor's.
+
+Limits apply once 50 requests have been answered over at least ten seconds. The fixed
+limits that take over when predictions fail come from the median of the last ten minutes.
+
 ## Choices worth knowing
 
 **Abandoned requests stay counted.** When a client leaves, its backend keeps

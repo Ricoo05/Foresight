@@ -3,7 +3,7 @@
 
 import { useRef, useState } from 'preact/hooks'
 import { Scale, font, spread, trace, useCanvas, type Point } from './chart'
-import { rate, type Future, type Plan, type Store } from './data'
+import { rate, steered, type Future, type Plan, type Store } from './data'
 import { isOpen, outcome, policyName, samePolicy } from './words'
 
 const BACK = 30_000
@@ -39,6 +39,7 @@ export function Fan({ store, picked, label }: { store: Store; picked: number | n
   const ref = useCanvas(({ ctx, width, height, ink }) => {
     const { frames, plan, before } = store
     const last = frames.at(-1)
+    const mine = steered(last)
     const small = width < 620
     const left = small ? 34 : 44
     const right = small ? 12 : 196
@@ -52,7 +53,7 @@ export function Fan({ store, picked, label }: { store: Store; picked: number | n
     let peak = 0
     frames.forEach((f, i) => {
       if (f.t < now - BACK - 500) return
-      const [a, b] = [rate(frames, i, 2, 'arrivals'), rate(frames, i, 2, 'answered')]
+      const [a, b] = [rate(frames, i, mine, 'arrivals'), rate(frames, i, mine, 'answered')]
       peak = Math.max(peak, a ?? 0, b ?? 0)
       asked.push(a === null ? null : [x(f.t), a])
       answered.push(b === null ? null : [x(f.t), b])
@@ -251,7 +252,8 @@ function describe(store: Store, offset: number): string[] {
   const show = (v: number | null | undefined) => (v === null || v === undefined ? 'unknown' : `${Math.round(v)} a second`)
   if (offset <= 0) {
     const i = store.frames.findLastIndex((f) => f.t <= t)
-    return [`${Math.round(-offset / 1000)} s ago`, `Arriving: ${show(rate(store.frames, i, 2, 'arrivals'))}`, `Answered: ${show(rate(store.frames, i, 2, 'answered'))}`]
+    const mine = steered(store.frames.at(-1))
+    return [`${Math.round(-offset / 1000)} s ago`, `Arriving: ${show(rate(store.frames, i, mine, 'arrivals'))}`, `Answered: ${show(rate(store.frames, i, mine, 'answered'))}`]
   }
   const plan = store.plan
   if (!plan) return ['No plan yet']

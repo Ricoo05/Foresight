@@ -1,8 +1,9 @@
 //! The page and its data. Answers only to this computer.
 
-use crate::demo::{Change, Controls, Demo, LANES, lock};
+use crate::demo::{Change, Controls, Demo, lock};
 use crate::feed::Source;
-use crate::steer::Reason;
+use crate::proxy::Proxy;
+use crate::steer::{Reason, Steering};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -27,20 +28,41 @@ const NOTES_KEPT: usize = 40;
 /// Requests a page must send to change anything. Other sites cannot add it.
 const TOKEN_HEADER: &str = "x-foresight-control";
 
-/// A moment in the life of the demo, sent four times a second.
+/// The present moment, sent four times a second.
 #[derive(Clone, Serialize)]
 struct FrameOut {
     /// Milliseconds since the start.
     t: u64,
-    lanes: [LaneOut; LANES.len()],
+    /// The one that Foresight steers comes last.
+    lanes: Vec<LaneOut>,
+    mode: Mode,
+    reason: Option<Reason>,
+    #[serde(flatten)]
+    demo: Option<DemoOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<SiteOut>,
+}
+
+/// What only the demo has.
+#[derive(Clone, Serialize)]
+struct DemoOut {
     edits: usize,
     sites: Vec<(Box<str>, usize)>,
     source: Source,
     controls: Controls,
     /// Seconds left of a timed slowdown.
     outage: Option<f64>,
-    mode: Mode,
-    reason: Option<Reason>,
+}
+
+/// What only a protected website has.
+#[derive(Clone, Serialize)]
+struct SiteOut {
+    /// The website's own addresses.
+    at: Vec<String>,
+    /// Where visitors connect.
+    listen: String,
+    /// False while it is being learned.
+    ready: bool,
 }
 
 /// Running totals for a lane, and its state right now.
@@ -101,8 +123,40 @@ enum Note {
 
 type Message = (&'static str, Arc<str>);
 
+/// A website being protected.
+pub struct Site {
+    pub proxy: Arc<Proxy>,
+    pub steering: Arc<Steering>,
+    /// The website's own addresses.
+    pub at: Vec<String>,
+    /// Where visitors connect.
+    pub listen: String,
+}
+
+enum Shown {
+    Demo(Arc<Demo>),
+    Site(Site),
+}
+
+impl Shown {
+    fn steering(&self) -> &Steering {
+        match self {
+            Self::Demo(demo) => &demo.steering,
+            Self::Site(site) => &site.steering,
+        }
+    }
+
+    /// The traffic that Foresight steers.
+    fn proxy(&self) -> &Arc<Proxy> {
+        match self {
+            Self::Demo(demo) => &demo.lanes[2].proxy,
+            Self::Site(site) => &site.proxy,
+        }
+    }
+}
+
 struct App {
-    demo: Arc<Demo>,
+    shown: Shown,
     began: Instant,
     port: u16,
     send: broadcast::Sender<Message>,
@@ -116,9 +170,24 @@ struct Past {
     plan: Option<Arc<str>>,
 }
 
+/// The page of the demo, with its controls.
 pub fn router(demo: Arc<Demo>, port: u16) -> Router {
+    let controls = Router::new()
+        .route("/api/controls", post(change))
+        .route("/api/slowdown", post(slowdown))
+        .route("/api/reset", post(reset))
+        .with_state(demo.clone());
+    pages(Shown::Demo(demo), controls, port)
+}
+
+/// The page of a real website. It shows, and changes nothing.
+pub fn site_router(site: Site, port: u16) -> Router {
+    pages(Shown::Site(site), Router::new(), port)
+}
+
+fn pages(shown: Shown, controls: Router, port: u16) -> Router {
     let app = Arc::new(App {
-        demo,
+        shown,
         began: Instant::now(),
         port,
         send: broadcast::channel(256).0,
@@ -154,10 +223,7 @@ pub fn router(demo: Arc<Demo>, port: u16) -> Router {
     ];
     let mut router = Router::new()
         .route("/api/stream", get(stream_all))
-        .route("/api/state", get(latest))
-        .route("/api/controls", post(change))
-        .route("/api/slowdown", post(slowdown))
-        .route("/api/reset", post(reset));
+        .route("/api/state", get(latest));
     for (path, kind, bytes) in files {
         let headers = [
             (header::CONTENT_TYPE, kind),
@@ -166,9 +232,10 @@ pub fn router(demo: Arc<Demo>, port: u16) -> Router {
         router = router.route(path, get(move || async move { (headers, bytes) }));
     }
     router
+        .with_state(app.clone())
+        .merge(controls)
         .layer(DefaultBodyLimit::max(4096))
-        .layer(middleware::from_fn_with_state(app.clone(), guard))
-        .with_state(app)
+        .layer(middleware::from_fn_with_state(app, guard))
 }
 
 /// Turn away anything that does not come from this page on this computer.
@@ -229,13 +296,12 @@ fn parse<T: for<'a> Deserialize<'a>>(
 }
 
 async fn change(
-    State(app): State<Arc<App>>,
+    State(demo): State<Arc<Demo>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Controls>, (StatusCode, String)> {
     let change: Change = parse(&headers, &body)?;
-    app.demo
-        .change(change)
+    demo.change(change)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.into()))
@@ -249,7 +315,7 @@ struct Slowdown {
 }
 
 async fn slowdown(
-    State(app): State<Arc<App>>,
+    State(demo): State<Arc<Demo>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Controls>, (StatusCode, String)> {
@@ -260,18 +326,15 @@ async fn slowdown(
             "seconds must be 1 to 60 and slowness 1 to 8".into(),
         ));
     }
-    app.demo.slow_down_for(s.seconds, s.slowness);
-    Ok(Json(app.demo.controls()))
+    demo.slow_down_for(s.seconds, s.slowness);
+    Ok(Json(demo.controls()))
 }
 
-async fn reset(State(app): State<Arc<App>>) -> Result<Json<Controls>, (StatusCode, String)> {
-    app.demo
-        .reset()
+async fn reset(State(demo): State<Arc<Demo>>) -> Result<Json<Controls>, (StatusCode, String)> {
+    demo.reset()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let t = app.time();
-    app.note(&Note::Reset { t });
-    Ok(Json(app.demo.controls()))
+    Ok(Json(demo.controls()))
 }
 
 async fn latest(State(app): State<Arc<App>>) -> Response {
@@ -333,37 +396,18 @@ impl App {
     }
 
     fn frame(&self) -> FrameOut {
-        let demo = &self.demo;
-        let (edits, sites) = demo.edits();
-        let (mode, reason) = demo.steering.mode();
+        let (mode, reason) = self.shown.steering().mode();
+        let (lanes, demo, site) = match &self.shown {
+            Shown::Demo(demo) => (demo_lanes(demo), Some(demo_out(demo)), None),
+            Shown::Site(site) => (vec![site_lane(&site.proxy)], None, Some(site_out(site))),
+        };
         FrameOut {
             t: self.time(),
-            lanes: std::array::from_fn(|i| {
-                let lane = &demo.lanes[i];
-                let (tally, counters) = (lane.tally(), lane.proxy.counters());
-                let (up, extra) = lane.proxy.serving();
-                LaneOut {
-                    arrivals: tally.arrivals.load(Relaxed),
-                    tries: tally.tries.load(Relaxed),
-                    answered: tally.answered.load(Relaxed),
-                    failed: tally.failed.load(Relaxed),
-                    waited: tally.waited.load(Relaxed),
-                    refused: counters.refused,
-                    wasted: counters.wasted,
-                    inside: lane.proxy.inflight(),
-                    up,
-                    extra,
-                    starting: lane.starting(),
-                    policy: lane.proxy.policy(),
-                }
-            }),
-            edits,
-            sites,
-            source: demo.feed.actual(),
-            controls: demo.controls(),
-            outage: demo.outage_left(),
+            lanes,
             mode,
             reason,
+            demo,
+            site,
         }
     }
 
@@ -373,17 +417,27 @@ impl App {
         let mut last: Option<FrameOut> = None;
         // The controls as last written in the log. A slider on the move is noted once,
         // when it comes to rest.
-        let mut noted = self.demo.controls();
+        let mut noted = None;
+        let mut resets = 0;
         let mut planned = 0;
         loop {
             ticker.tick().await;
             let frame = self.frame();
             if let Some(before) = &last {
                 self.compare(before, &frame);
-                if before.controls == frame.controls && noted != frame.controls {
-                    let (t, from, to) = (frame.t, noted, frame.controls);
+            }
+            if let (Shown::Demo(demo), Some(now)) = (&self.shown, &frame.demo) {
+                let t = frame.t;
+                let to = now.controls;
+                let from = *noted.get_or_insert(to);
+                let before = last.as_ref().and_then(|f| f.demo.as_ref());
+                if from != to && before.is_some_and(|b| b.controls == to) {
                     self.note(&Note::Controls { t, from, to });
-                    noted = to;
+                    noted = Some(to);
+                }
+                let count = demo.resets();
+                if std::mem::replace(&mut resets, count) != count {
+                    self.note(&Note::Reset { t });
                 }
             }
             let text: Arc<str> = serde_json::to_string(&frame).expect("plain data").into();
@@ -395,9 +449,9 @@ impl App {
                 }
                 let _ = self.send.send(("frame", text));
             }
-            if let Some(plan) = self.demo.steering.plan().filter(|p| p.number != planned) {
+            if let Some(plan) = self.shown.steering().plan().filter(|p| p.number != planned) {
                 planned = plan.number;
-                let age = self.demo.lanes[2].proxy.now().saturating_sub(plan.at) / 1000;
+                let age = self.shown.proxy().now().saturating_sub(plan.at) / 1000;
                 let out = PlanOut {
                     number: plan.number,
                     t: self.time().saturating_sub(age),
@@ -418,11 +472,9 @@ impl App {
 
     fn compare(&self, before: &FrameOut, after: &FrameOut) {
         let t = after.t;
-        if before.source != after.source {
-            self.note(&Note::Source {
-                t,
-                source: after.source,
-            });
+        let source = |f: &FrameOut| f.demo.as_ref().map(|d| d.source);
+        if let Some(now) = source(after).filter(|_| source(before) != source(after)) {
+            self.note(&Note::Source { t, source: now });
         }
         if (before.mode, before.reason) != (after.mode, after.reason) {
             self.note(&Note::Mode {
@@ -431,9 +483,72 @@ impl App {
                 reason: after.reason,
             });
         }
-        let (from, to) = (before.lanes[2].policy, after.lanes[2].policy);
-        if from != to {
+        let steered = |f: &FrameOut| f.lanes.last().map(|lane| lane.policy);
+        if let (Some(from), Some(to)) = (steered(before), steered(after))
+            && from != to
+        {
             self.note(&Note::Policy { t, from, to });
         }
+    }
+}
+
+fn demo_lanes(demo: &Demo) -> Vec<LaneOut> {
+    let lane = |lane: &Arc<crate::demo::Lane>| {
+        let (tally, counters) = (lane.tally(), lane.proxy.counters());
+        let (up, extra) = lane.proxy.serving();
+        LaneOut {
+            arrivals: tally.arrivals.load(Relaxed),
+            tries: tally.tries.load(Relaxed),
+            answered: tally.answered.load(Relaxed),
+            failed: tally.failed.load(Relaxed),
+            waited: tally.waited.load(Relaxed),
+            refused: counters.refused,
+            wasted: counters.wasted,
+            inside: lane.proxy.inflight(),
+            up,
+            extra,
+            starting: lane.starting(),
+            policy: lane.proxy.policy(),
+        }
+    };
+    demo.lanes.iter().map(lane).collect()
+}
+
+fn demo_out(demo: &Demo) -> DemoOut {
+    let (edits, sites) = demo.edits();
+    DemoOut {
+        edits,
+        sites,
+        source: demo.feed.actual(),
+        controls: demo.controls(),
+        outage: demo.outage_left(),
+    }
+}
+
+/// Real visitors report nothing, so everything is what the proxy itself has seen.
+fn site_lane(proxy: &Proxy) -> LaneOut {
+    let counters = proxy.counters();
+    let (up, extra) = proxy.serving();
+    LaneOut {
+        arrivals: counters.arrivals,
+        tries: counters.attempts,
+        answered: counters.answered,
+        failed: counters.errors,
+        waited: counters.hung_up,
+        refused: counters.refused,
+        wasted: counters.wasted,
+        inside: proxy.inflight(),
+        up,
+        extra,
+        starting: Vec::new(),
+        policy: proxy.policy(),
+    }
+}
+
+fn site_out(site: &Site) -> SiteOut {
+    SiteOut {
+        at: site.at.clone(),
+        listen: site.listen.clone(),
+        ready: site.proxy.ready(),
     }
 }
