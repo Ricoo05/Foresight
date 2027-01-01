@@ -1,0 +1,238 @@
+//! Learns what the world looks like from what a proxy can see.
+
+use crate::sim::{MILLI, Micros, SECOND, Spread, World};
+use std::collections::VecDeque;
+
+const SLICE: Micros = SECOND / 4;
+const SLICES: usize = 40;
+
+/// The best guess at the world, with the relative error of its two main numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Estimate {
+    pub world: World,
+    pub arrival_error: f64,
+    pub service_error: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Estimator {
+    /// Used for anything not seen yet.
+    prior: World,
+    started: Option<Micros>,
+    /// Arrivals per slice. The last entry is the slice being filled.
+    arrivals: VecDeque<u32>,
+    slice: u64,
+    service: VecDeque<(Micros, Micros)>,
+    patience: VecDeque<Micros>,
+    /// What clients did after a failure: the wait before a retry, or nothing.
+    outcomes: VecDeque<(Micros, Option<Micros>)>,
+    /// Retry numbers seen, kept as (when, number) with larger numbers in front.
+    highest: VecDeque<(Micros, u8)>,
+}
+
+impl Estimator {
+    pub fn new(prior: World) -> Self {
+        Self {
+            prior,
+            started: None,
+            arrivals: VecDeque::from([0]),
+            slice: 0,
+            service: VecDeque::new(),
+            patience: VecDeque::new(),
+            outcomes: VecDeque::new(),
+            highest: VecDeque::new(),
+        }
+    }
+
+    fn roll(&mut self, now: Micros) {
+        let slice = now / SLICE;
+        if self.started.is_none() {
+            self.started = Some(now);
+            self.slice = slice;
+        }
+        // After a long silence every old slice is empty anyway.
+        let steps = slice.saturating_sub(self.slice).min(SLICES as u64 + 1);
+        for _ in 0..steps {
+            self.arrivals.push_back(0);
+        }
+        while self.arrivals.len() > SLICES + 1 {
+            self.arrivals.pop_front();
+        }
+        self.slice = self.slice.max(slice);
+    }
+
+    /// A new request, not a retry.
+    pub fn arrival(&mut self, now: Micros) {
+        self.roll(now);
+        *self.arrivals.back_mut().expect("never empty") += 1;
+    }
+
+    /// The backend reported how long it worked on a request.
+    pub fn served(&mut self, now: Micros, took: Micros) {
+        self.service.push_back((now, took.max(1)));
+        if self.service.len() > 4096 {
+            self.service.pop_front();
+        }
+    }
+
+    /// A client hung up after waiting this long.
+    pub fn hung_up(&mut self, waited: Micros) {
+        push_limited(&mut self.patience, waited, 31);
+    }
+
+    /// A client came back `wait` after attempt number `attempt` failed.
+    pub fn retried(&mut self, now: Micros, attempt: u8, wait: Micros) {
+        push_limited(
+            &mut self.outcomes,
+            (now, Some(wait >> attempt.min(10))),
+            200,
+        );
+        let number = attempt.saturating_add(1);
+        while self.highest.back().is_some_and(|h| h.1 <= number) {
+            self.highest.pop_back();
+        }
+        self.highest.push_back((now, number));
+    }
+
+    /// A client with tries left did not come back.
+    pub fn walked_away(&mut self, now: Micros) {
+        push_limited(&mut self.outcomes, (now, None), 200);
+    }
+
+    /// The most retries any client has made lately.
+    pub fn max_retries(&self) -> u8 {
+        self.highest.front().map_or(self.prior.max_retries, |h| h.1)
+    }
+
+    pub fn estimate(&mut self, now: Micros, replicas: u32) -> Estimate {
+        self.roll(now);
+        while self
+            .service
+            .front()
+            .is_some_and(|s| s.0 + 30 * SECOND < now)
+        {
+            self.service.pop_front();
+        }
+        while self
+            .highest
+            .front()
+            .is_some_and(|h| h.0 + 60 * SECOND < now)
+        {
+            self.highest.pop_front();
+        }
+        while self
+            .outcomes
+            .front()
+            .is_some_and(|o| o.0 + 30 * SECOND < now)
+        {
+            self.outcomes.pop_front();
+        }
+        let (arrival_rate, arrival_error) = self.arrival_rate(now);
+        let (service_mean, cv, service_error) = self.service_time(now);
+        let retried: Vec<Micros> = self.outcomes.iter().filter_map(|o| o.1).collect();
+        // Four imaginary clients who behave as assumed keep early guesses sane.
+        let chance = (retried.len() as f64 + 4.0 * self.prior.retry_chance)
+            / (self.outcomes.len() as f64 + 4.0);
+        let backoff = if retried.len() >= 5 {
+            retried.iter().sum::<u64>() / retried.len() as u64
+        } else {
+            self.prior.backoff
+        };
+        Estimate {
+            world: World {
+                arrival_rate,
+                service_mean,
+                spread: Spread::LogNormal(cv),
+                replicas,
+                client_timeout: self.client_timeout(),
+                max_retries: self.max_retries(),
+                retry_chance: chance.clamp(0.0, 1.0),
+                backoff,
+                ..self.prior
+            },
+            arrival_error,
+            service_error,
+        }
+    }
+
+    fn client_timeout(&self) -> Micros {
+        if self.patience.len() < 5 {
+            return self.prior.client_timeout;
+        }
+        let mut sorted: Vec<_> = self.patience.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2].max(MILLI)
+    }
+
+    /// Use the long window, unless the short one shows the rate has moved.
+    fn arrival_rate(&self, now: Micros) -> (f64, f64) {
+        let Some(started) = self.started else {
+            return (self.prior.arrival_rate, 0.25);
+        };
+        // Count whole slices, plus the part of the current one that has passed.
+        let partial = now.saturating_sub(self.slice * SLICE);
+        let window = |slices: usize| {
+            let taken = slices.min(self.arrivals.len() - 1);
+            let count: u32 = self.arrivals.iter().rev().take(taken + 1).sum();
+            let span = (taken as u64 * SLICE + partial)
+                .min(now.saturating_sub(started))
+                .max(SLICE);
+            (f64::from(count), span as f64 / SECOND as f64)
+        };
+        let (long, long_span) = window(SLICES);
+        let (short, short_span) = window(6);
+        let expected = long / long_span * short_span;
+        let moved = (short - expected).abs() > 3.0 * libm::sqrt(expected.max(4.0));
+        let (count, span) = if moved {
+            (short, short_span)
+        } else {
+            (long, long_span)
+        };
+        (
+            count / span,
+            (1.0 / libm::sqrt(count.max(1.0))).clamp(0.05, 0.5),
+        )
+    }
+
+    /// Mean, coefficient of variation and relative error of the service time.
+    fn service_time(&self, now: Micros) -> (Micros, f64, f64) {
+        let prior_cv = match self.prior.spread {
+            Spread::Fixed => 0.0,
+            Spread::Exponential => 1.0,
+            Spread::LogNormal(cv) => cv,
+        };
+        let stats = |since: Micros| {
+            let values = self.service.iter().rev().take_while(|s| s.0 + since >= now);
+            let (mut n, mut sum, mut squares) = (0.0, 0.0, 0.0);
+            for &(_, took) in values {
+                n += 1.0;
+                sum += took as f64;
+                squares += took as f64 * took as f64;
+            }
+            let mean = sum / f64::max(n, 1.0);
+            let variance = (squares / f64::max(n, 1.0) - mean * mean).max(0.0);
+            (n, mean, libm::sqrt(variance))
+        };
+        let (mut n, mut mean, mut deviation) = stats(4 * SECOND);
+        if n < 8.0 {
+            (n, mean, deviation) = stats(30 * SECOND);
+        }
+        if n < 8.0 {
+            return (self.prior.service_mean, prior_cv, 0.25);
+        }
+        let (short_n, short_mean, short_deviation) = stats(SECOND);
+        let noise = deviation.max(0.1 * mean) / libm::sqrt(short_n.max(1.0));
+        if short_n >= 8.0 && (short_mean - mean).abs() > 3.0 * noise {
+            (n, mean, deviation) = (short_n, short_mean, short_deviation);
+        }
+        let cv = (deviation / mean).clamp(0.0, 3.0);
+        (mean as Micros, cv, (cv / libm::sqrt(n)).clamp(0.05, 0.5))
+    }
+}
+
+fn push_limited<T>(list: &mut VecDeque<T>, item: T, limit: usize) {
+    list.push_back(item);
+    if list.len() > limit {
+        list.pop_front();
+    }
+}

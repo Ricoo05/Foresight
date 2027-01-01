@@ -1,0 +1,210 @@
+//! A simulated "real" system with a controller attached. The controller learns
+//! only from events a proxy could see, never from the true settings.
+
+use foresight_engine::*;
+use serde::{Deserialize, Serialize};
+
+/// The demo system, in the state its operator believes to be normal.
+pub fn normal() -> World {
+    World {
+        arrival_rate: 190.0,
+        service_mean: 40 * MILLI,
+        spread: Spread::LogNormal(0.5),
+        replicas: 3,
+        slots_per_replica: 4,
+        queue_per_replica: 200,
+        client_timeout: SECOND,
+        max_retries: 3,
+        retry_chance: 1.0,
+        backoff: 100 * MILLI,
+        boot_time: 6 * SECOND,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Change {
+    /// Multiplies the normal arrival rate.
+    Load(f64),
+    /// Multiplies the normal service time.
+    Slowness(f64),
+    Replicas(u32),
+    Retries(u8),
+}
+
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub name: &'static str,
+    /// The system before anything happens to it.
+    pub base: World,
+    /// What happens and when, in seconds.
+    pub script: Vec<(u64, Change)>,
+    pub seconds: u64,
+}
+
+pub fn scenarios() -> Vec<Scenario> {
+    use Change::*;
+    let s = |name, script: &[(u64, Change)]| Scenario {
+        name,
+        base: normal(),
+        script: script.to_vec(),
+        seconds: 90,
+    };
+    vec![
+        s("steady", &[]),
+        s(
+            "short slowdown",
+            &[(20, Slowness(4.0)), (28, Slowness(1.0))],
+        ),
+        s("long slowdown", &[(20, Slowness(2.5)), (65, Slowness(1.0))]),
+        s("traffic spike", &[(20, Load(2.2)), (32, Load(1.0))]),
+        s("lasting growth", &[(20, Load(1.9))]),
+        s("replica dies", &[(20, Replicas(2)), (60, Replicas(3))]),
+        s(
+            "eager clients",
+            &[(10, Retries(5)), (20, Slowness(4.0)), (26, Slowness(1.0))],
+        ),
+        s(
+            "repeated blips",
+            &[
+                (20, Slowness(4.0)),
+                (24, Slowness(1.0)),
+                (40, Slowness(4.0)),
+                (44, Slowness(1.0)),
+                (60, Slowness(4.0)),
+                (64, Slowness(1.0)),
+            ],
+        ),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    None,
+    Fixed,
+    Foresight,
+    /// Foresight without the ability to add replicas.
+    ForesightNoScaling,
+}
+
+pub const PROTECTIONS: [Protection; 4] = [
+    Protection::None,
+    Protection::Fixed,
+    Protection::Foresight,
+    Protection::ForesightNoScaling,
+];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Score {
+    pub arrivals: u64,
+    pub answered: u64,
+    /// Requests answered over the last 15 seconds, as a share of arrivals.
+    pub final_share: f64,
+    pub extra_replica_seconds: f64,
+    pub policy_changes: u32,
+    pub fallback_seconds: f64,
+}
+
+/// One line of a trace, for looking at a run in detail.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub at: f64,
+    pub answered: u64,
+    pub arrivals: u64,
+    pub inflight: u32,
+    pub decision: Option<Decision>,
+}
+
+pub fn run(
+    scenario: &Scenario,
+    protection: Protection,
+    seed: u64,
+    settings: Settings,
+    mut trace: Option<&mut Vec<Step>>,
+) -> Score {
+    const TICK: Micros = SECOND / 2;
+    let base = scenario.base;
+    let fixed = Controller::fixed_limits(&base);
+    let start = if protection == Protection::Fixed {
+        fixed
+    } else {
+        Policy::default()
+    };
+    let steers = matches!(
+        protection,
+        Protection::Foresight | Protection::ForesightNoScaling
+    );
+    let settings = Settings {
+        max_extra: if protection == Protection::ForesightNoScaling {
+            0
+        } else {
+            settings.max_extra
+        },
+        ..settings
+    };
+    let mut sim = Sim::new(base, start, seed);
+    sim.watch();
+    let mut estimator = Estimator::new(base);
+    let mut controller = Controller::new(settings, fixed, seed ^ 0xabcd);
+    let mut script = scenario.script.iter().peekable();
+    let (mut extra, mut changes, mut fallback) = (0.0, 0, 0.0);
+    let mut late = Totals::default();
+    for tick in 1..=scenario.seconds * 2 {
+        let now = tick * TICK;
+        let before = sim.totals();
+        sim.advance(now);
+        for (at, event) in sim.take_events() {
+            match event {
+                Event::Arrival => estimator.arrival(at),
+                Event::Served { took } => estimator.served(at, took),
+                Event::HungUp { waited } => estimator.hung_up(waited),
+                Event::Retried { attempt, wait } => estimator.retried(at, attempt, wait),
+                Event::WalkedAway => estimator.walked_away(at),
+            }
+        }
+        let mut decision = None;
+        if steers {
+            let estimate = estimator.estimate(now, sim.world().replicas);
+            let d = controller.step(now, &estimate, &sim.observe(), sim.totals().answered);
+            sim.set_policy(d.policy);
+            changes += u32::from(d.changed);
+            fallback += f64::from(u8::from(d.mode == Mode::Fallback)) / 2.0;
+            decision = Some(d);
+        }
+        extra += f64::from(sim.policy().extra_replicas) / 2.0;
+        if let Some(trace) = trace.as_deref_mut() {
+            let t = sim.totals();
+            trace.push(Step {
+                at: now as f64 / SECOND as f64,
+                answered: t.answered - before.answered,
+                arrivals: t.arrivals - before.arrivals,
+                inflight: sim.inflight(),
+                decision,
+            });
+        }
+        while let Some(&&(_, change)) = script.peek().filter(|s| s.0 * SECOND <= now) {
+            script.next();
+            match change {
+                Change::Load(x) => sim.set_arrival_rate(base.arrival_rate * x),
+                Change::Slowness(x) => {
+                    sim.set_service_mean((base.service_mean as f64 * x) as Micros)
+                }
+                Change::Replicas(n) => sim.set_replicas(n),
+                Change::Retries(n) => sim.set_client_retries(n, base.retry_chance),
+            }
+        }
+        if tick == (scenario.seconds - 15) * 2 {
+            late = sim.totals();
+        }
+    }
+    let t = sim.totals();
+    Score {
+        arrivals: t.arrivals,
+        answered: t.answered,
+        final_share: (t.answered - late.answered) as f64
+            / (t.arrivals - late.arrivals).max(1) as f64,
+        extra_replica_seconds: extra,
+        policy_changes: changes,
+        fallback_seconds: fallback,
+    }
+}
