@@ -44,22 +44,28 @@ service is watched for 28. Average of six runs:
 
 | | Requests answered | Seconds of near silence |
 | --- | ---: | ---: |
-| No protection | 3% (3 to 3) | 26.4 |
-| Fixed limits | 74% (73 to 77) | 6.3 |
-| Foresight | 82% (80 to 84) | 0.7 |
+| No protection | 3% (2 to 3) | 26.4 |
+| Fixed limits | 74% (73 to 76) | 6.4 |
+| Foresight | 83% (81 to 84) | 0.5 |
 
-**In front of websites it was told nothing about.** A small Node site and a small
-Python site become three times slower for 9 seconds of a minute. Visitors arrive
-whether or not the site keeps up, and some refresh or retry. One run each:
+**In front of websites it was told nothing about.** Seven small sites go through ten
+kinds of trouble in runs of 30 seconds. Visitors arrive whether or not the site keeps
+up, and some refresh or retry. Foresight starts with the site and has to learn it on the
+way. These are three of the sites, by percentage of requests answered, alone → through
+Foresight, averaged over two runs:
 
-| | Alone | Through Foresight |
-| --- | ---: | ---: |
-| Node: requests answered | 47% | 84% |
-| Node: seconds of near silence | 26 | 0 |
-| Node: seconds to recover | 22 | 2 |
-| Python: requests answered | 21% | 82% |
-| Python: seconds of near silence | 45 | 0 |
-| Python: seconds to recover | did not | 2 |
+TABLE
+
+It helps most when a site with room to spare is knocked over and cannot get up. It does
+not help everywhere:
+
+- The computing site already drops the work of visitors who leave, so it recovers by
+  itself. Foresight needs the first seconds to find that out, which costs it CPULOSS of
+  its answers.
+- In a long slowdown there is too little capacity, and no limit can add any.
+- A site that mixes quick and slow pages lost 3% of its answers during a deploy.
+
+[All seven sites](results/real-sites.jsonl) are in the results.
 
 **In simulation.** 960 runs: eight situations, six kinds of protection, 20 random
 seeds each. The numbers are the percentage of requests answered.
@@ -94,8 +100,9 @@ What the table also shows:
 Raw results are in [`results`](results). To repeat them:
 
 ```bash
-cargo build --release
+cargo build --release && (cd edge && cargo build --release)
 python3 scripts/live_outage.py
+python3 scripts/real_sites.py
 OUT=results/trials.jsonl ./target/release/foresight-trials 20
 ```
 

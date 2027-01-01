@@ -80,15 +80,32 @@ limits that take over when predictions fail come from the median of the last ten
 working on a request after its visitor has left. Foresight then waits for the answer,
 because only that shows when the work is done. Other services drop the work if they are
 told, and must be told, or they fill up with requests nobody waits for. Foresight finds
-out which kind it faces. When enough abandoned requests are ahead of others in the
-queue, it cancels them. If the others finish as if the queue had become shorter, twice
-in a row, the service notices. From then on every departure is passed on, and the
-simulated futures drop abandoned work as well. At most 5,000 a minute are passed on to
-each copy of a site, so that the computer does not run out of ports.
+out which kind it faces. When at least 16 abandoned requests make up half of what is
+ahead of others in the queue, it cancels them. If the others finish as if the queue had
+become shorter, twice in a row, the service notices. From then on every departure is
+passed on, and the simulated futures drop abandoned work as well. After a clear no, it
+asks again later and wants more proof. At most 5,000 departures a minute are passed on
+to each copy of a site, so that the computer does not run out of ports.
+
+**Idle connections are given up early.** Servers close connections that have been idle
+for a few seconds, and a request sent at that very moment is lost. Foresight drops them
+after a second and a half, before common servers do. It sends a request again only if
+nothing of it was sent the first time, so no order or payment can arrive twice.
 
 **Patience is estimated as in medical survival studies.** Clients also leave for
 their own reasons, such as a closed tab. Everyone who waited longer and was
 answered is evidence that patience is greater than those early leavers suggest.
+
+**What is left at the end counts too.** A queue can take longer to clear than the 15
+seconds that are simulated. Then no action wins anybody back in time, and all would look
+the same. So a future that ends badly is also charged for the time its queue still needs.
+
+**When nothing can be lost, the queue is cleared.** If nobody has been answered for longer
+than visitors wait, and most of the work inside is for people who have left, Foresight lets
+almost nobody in until three quarters of it is gone, or the rest fits into free places.
+This also corrects wrong beliefs. A limit that is far too high keeps the number inside
+constant, and then every size of site explains what is seen equally well. Watching the
+queue drain tells them apart.
 
 **Large services are simulated in miniature.** With thousands of requests
 inside, Foresight simulates a copy with the same ratios of load, capacity and

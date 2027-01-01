@@ -459,3 +459,128 @@ fn a_new_replica_always_comes_with_limits() {
         }
     }
 }
+
+/// A queue that takes some 25 seconds to clear, when plans look 10 seconds ahead.
+#[test]
+fn a_queue_that_outlasts_the_plan_still_makes_a_difference() {
+    let world = World {
+        queue_per_replica: 1_000_000,
+        ..demo()
+    };
+    for seed in 0..10 {
+        let mut sim = Sim::new(world, Policy::default(), seed);
+        sim.watch();
+        sim.advance(5 * SECOND);
+        sim.set_service_mean(3 * SECOND);
+        sim.advance(17 * SECOND);
+        sim.set_service_mean(world.service_mean);
+        let seen = sim.observe();
+        assert!(seen.inflight.len() > 6_000, "{}", seen.inflight.len());
+        let policies = candidates(&world, 0, Policy::default(), 0);
+        let futures = explore(&exact(world), &seen, &policies, &settings(4), seed);
+        assert!(futures.iter().all(|f| f.healthy == 0.0), "too easy");
+        let limited = futures.iter().filter(|f| f.policy.inflight_limit.is_some());
+        let best = limited.map(|f| f.cost).fold(f32::MAX, f32::min);
+        assert!(best < 0.8 * futures[0].cost, "{best} {}", futures[0].cost);
+    }
+}
+
+/// A service with 12 slots, mistaken for one with 3,072 slow ones.
+const MISTAKEN: World = World {
+    arrival_rate: 400.0,
+    service_mean: 1_400 * MILLI,
+    spread: Spread::LogNormal(0.5),
+    replicas: 4,
+    slots_per_replica: 768,
+    queue_per_replica: 100_000,
+    client_timeout: 200 * MILLI,
+    max_retries: 5,
+    retry_chance: 0.8,
+    backoff: 250 * MILLI,
+    boot_time: 6 * SECOND,
+    drops_abandoned: false,
+};
+const TRUE_SIZE: World = World {
+    service_mean: 11 * MILLI,
+    slots_per_replica: 3,
+    ..MISTAKEN
+};
+
+fn inside(gone: usize, waiting: usize) -> Observed {
+    let request = |client_waiting| Inflight {
+        age: if client_waiting { 50 } else { 1_400 } * MILLI,
+        attempt: 1,
+        client_waiting,
+    };
+    Observed {
+        inflight: [vec![request(false); gone], vec![request(true); waiting]].concat(),
+        ..Observed::default()
+    }
+}
+
+#[test]
+fn a_hopeless_queue_is_cleared_and_the_door_opens_again() {
+    let mut c = Controller::new(settings(4), Controller::fixed_limits(&MISTAKEN), 1);
+    let mut now = 0;
+    let mut step = |world, seen: &Observed, answered| {
+        now += SECOND / 2;
+        c.step(now, &exact(world), seen, answered).policy
+    };
+    step(MISTAKEN, &inside(1_500, 36), 500);
+    let shut = (0..10).position(|_| {
+        step(MISTAKEN, &inside(1_500, 36), 500).inflight_limit == Some(MISTAKEN.replicas)
+    });
+    assert!(shut.is_some_and(|steps| steps >= 2), "{shut:?}");
+    // It stays shut while the queue drains, and no longer.
+    let draining = step(TRUE_SIZE, &inside(900, 4), 500);
+    assert_eq!(draining.inflight_limit, Some(4));
+    for _ in 0..8 {
+        // A few slow ones are left and nobody has been answered yet.
+        let limit = step(TRUE_SIZE, &inside(5, 4), 500).inflight_limit;
+        assert!(limit.is_none_or(|l| l >= 12), "left at {limit:?}");
+    }
+    // The same again soon after, as when a service freezes twice.
+    step(TRUE_SIZE, &inside(0, 5), 900);
+    let again = (0..10).any(|_| step(TRUE_SIZE, &inside(600, 9), 900).inflight_limit == Some(4));
+    assert!(again, "the second freeze was not noticed");
+    let limit = step(TRUE_SIZE, &inside(5, 4), 900).inflight_limit;
+    assert!(limit.is_none_or(|l| l >= 12), "left at {limit:?}");
+}
+
+/// Ending it must not take away protection that is still needed.
+#[test]
+fn opening_the_door_keeps_the_limits_that_are_needed() {
+    let busy = World {
+        arrival_rate: 2_000.0,
+        ..TRUE_SIZE
+    };
+    let mut c = Controller::new(settings(4), Controller::fixed_limits(&busy), 1);
+    let steps = [(1_500, 36); 12]
+        .into_iter()
+        .chain([(300, 9), (100, 9), (20, 9)]);
+    let mut last = Policy::default();
+    for (i, (gone, waiting)) in steps.enumerate() {
+        let now = (i as u64 + 1) * SECOND / 2;
+        last = c.step(now, &exact(busy), &inside(gone, waiting), 0).policy;
+    }
+    let limit = last.inflight_limit.expect("still overloaded");
+    assert!((12..500).contains(&limit), "{limit}");
+}
+
+/// Nobody is turned away for this while there are people it could still help.
+#[test]
+fn a_queue_of_waiting_visitors_is_not_cleared() {
+    let slots = TRUE_SIZE.replicas * TRUE_SIZE.slots_per_replica;
+    for (gone, waiting, answers) in [(600, 900, 0), (1_500, 36, 100), (7, 3, 0)] {
+        let mut c = Controller::new(settings(4), Controller::fixed_limits(&TRUE_SIZE), 1);
+        for i in 1..=20 {
+            let seen = inside(gone, waiting);
+            let d = c.step(i * SECOND / 2, &exact(TRUE_SIZE), &seen, i * answers);
+            let limit = d.policy.inflight_limit;
+            assert!(
+                limit.is_none_or(|l| l >= slots),
+                "{gone} {waiting}: {limit:?}"
+            );
+        }
+    }
+}

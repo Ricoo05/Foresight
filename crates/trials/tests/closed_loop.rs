@@ -3,7 +3,7 @@
 use foresight_engine::draw::{Purpose, uniform};
 use foresight_engine::*;
 use foresight_trials::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QUICK: Settings = Settings {
     horizon: 10 * SECOND,
@@ -91,6 +91,67 @@ fn systems_met_during_a_cold_start_recover() {
     }
 }
 
+/// Most servers queue without a limit. After a long freeze that queue can take longer to
+/// clear than the planner looks ahead, and it must still be cleared.
+#[test]
+fn a_backlog_longer_than_the_plan_is_cleared() {
+    // The last ones recovered too slowly once.
+    long_freeze(Protection::Foresight, 0, 0.05, &[22, 152, 202], None);
+}
+
+/// A wrong idea of the service's size must not keep itself alive either.
+#[test]
+fn a_backlog_is_cleared_even_when_nobody_describes_the_service() {
+    // The last ones never came back once.
+    long_freeze(Protection::Unaided, 30, 0.10, &[107, 159, 208, 227], None);
+}
+
+#[test]
+fn a_second_freeze_soon_after_the_first_is_survived() {
+    long_freeze(Protection::Foresight, 0, 0.05, &[22, 152, 202], Some(10));
+    long_freeze(
+        Protection::Unaided,
+        30,
+        0.10,
+        &[107, 159, 208, 227],
+        Some(10),
+    );
+}
+
+fn long_freeze(
+    protection: Protection,
+    quiet: u64,
+    allowance: f64,
+    known: &[u64],
+    again_after: Option<u64>,
+) {
+    check_also(protection, allowance, known, |seed| {
+        let mut s = random_case(seed);
+        s.base.queue_per_replica = 1_000_000;
+        s.base.max_retries = s.base.max_retries.max(3);
+        s.base.retry_chance = s.base.retry_chance.max(0.8);
+        s.script = vec![
+            // A request met by the freeze takes three seconds.
+            (
+                quiet + 12,
+                Change::Slowness(3e6 / s.base.service_mean as f64),
+            ),
+            (quiet + 24, Change::Slowness(1.0)),
+        ];
+        s.seconds = quiet + 100;
+        if let Some(pause) = again_after {
+            let first = s.script.clone();
+            s.script.extend(
+                first
+                    .into_iter()
+                    .map(|(at, change)| (at + 12 + pause, change)),
+            );
+            s.seconds += 12 + pause;
+        }
+        s
+    });
+}
+
 fn compare(protection: Protection, quiet: u64, allowance: f64, drops: bool) {
     check(protection, allowance, |seed| {
         let mut s = random_case(seed);
@@ -102,8 +163,21 @@ fn compare(protection: Protection, quiet: u64, allowance: f64, drops: bool) {
 }
 
 fn check(protection: Protection, allowance: f64, case: impl Fn(u64) -> Scenario + Sync) {
+    check_also(protection, allowance, &[], case);
+}
+
+/// The usual random systems, and some that went wrong before.
+fn check_also(
+    protection: Protection,
+    allowance: f64,
+    known: &[u64],
+    case: impl Fn(u64) -> Scenario + Sync,
+) {
     let cases: u64 = std::env::var("LOOPS").map_or(60, |v| v.parse().unwrap());
-    let next = AtomicU64::new(0);
+    let seeds: Vec<u64> = (0..cases)
+        .chain(known.iter().copied().filter(|&seed| seed >= cases))
+        .collect();
+    let next = AtomicUsize::new(0);
     let workers =
         std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(1));
     let rows: Vec<(u64, f64, f64, f64, Scenario)> = std::thread::scope(|scope| {
@@ -112,10 +186,9 @@ fn check(protection: Protection, allowance: f64, case: impl Fn(u64) -> Scenario 
                 scope.spawn(|| {
                     let mut mine = Vec::new();
                     loop {
-                        let seed = next.fetch_add(1, Ordering::Relaxed);
-                        if seed >= cases {
+                        let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             return mine;
-                        }
+                        };
                         let s = case(seed);
                         let share = |x: Score| x.answered as f64 / x.arrivals.max(1) as f64;
                         let ours = run(&s, protection, seed, QUICK, None);

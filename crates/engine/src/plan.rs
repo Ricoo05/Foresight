@@ -173,6 +173,8 @@ struct Outcome {
     collapses_at: Option<Micros>,
     unanswered: f64,
     arrivals: f64,
+    /// Seconds of work still inside at the end.
+    backlog: f64,
 }
 
 fn judge(sim: &Sim, open_at_start: u64, scale: f64) -> Outcome {
@@ -210,6 +212,7 @@ fn judge(sim: &Sim, open_at_start: u64, scale: f64) -> Outcome {
         collapses_at,
         unanswered: (t.arrivals + open_at_start).saturating_sub(t.answered) as f64 * scale,
         arrivals: t.arrivals as f64 * scale,
+        backlog: f64::from(sim.inflight()) / world.capacity(sim.live_replicas().max(1)),
         points: points
             .iter()
             .map(|b| (f64::from(b.answered) * scale * (SECOND / POINT) as f64) as f32)
@@ -278,12 +281,16 @@ fn summarise(policy: Policy, outcomes: &[Outcome], settings: &Settings) -> Futur
     let worst = outcomes.iter().map(|o| o.unanswered).fold(0.0, f64::max);
     let stuck = mean(&|o| f64::from(u8::from(!o.healthy)));
     let arrivals = mean(&|o| o.arrivals);
+    let left = mean(&|o| if o.healthy { 0.0 } else { o.backlog });
     let seconds = settings.horizon as f64 / SECOND as f64;
     // Requests lost, leaning towards the worst case; a charge for ending the
-    // horizon still broken, since that loss continues; the price of hardware.
+    // horizon still broken, since that loss continues, and for the time it then takes
+    // to clear the backlog; the price of hardware. Without the charge for the backlog,
+    // all plans look alike when none can clear it within the horizon.
     let cost = unanswered
         + 0.5 * (worst - unanswered)
         + 0.5 * stuck * arrivals
+        + 0.5 * left * arrivals / seconds
         + f64::from(policy.extra_replicas) * settings.replica_cost * seconds
         + 0.001 * f64::from(restraint(policy));
     let length = outcomes.iter().map(|o| o.points.len()).min().unwrap_or(0);

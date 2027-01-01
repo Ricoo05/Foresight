@@ -17,6 +17,10 @@ const GOOD_TO_RESUME: usize = 6;
 /// Predictions are not held against the planner while it is still learning what
 /// normal traffic looks like.
 const LEARNING: Micros = 10 * SECOND;
+/// Fewer answers than this share of requests counts as silence.
+const SILENCE: f64 = 0.1;
+/// Abandoned requests that must be inside before they are cleared out.
+const WORTH_CLEARING: usize = 8;
 /// Plans in a row that must agree before a limit is relaxed.
 const CALM_PLANS: u32 = 4;
 
@@ -63,6 +67,12 @@ pub struct Controller {
     promises: VecDeque<Promise>,
     checks: VecDeque<bool>,
     first_step: Option<Micros>,
+    /// When the last step was, and how many requests had been answered by then.
+    last: (Micros, u64),
+    /// Since when hardly anyone has been answered.
+    silent_since: Option<Micros>,
+    /// How many requests were inside when clearing them out began.
+    clearing: Option<usize>,
     seed: u64,
 }
 
@@ -77,6 +87,9 @@ impl Controller {
             promises: VecDeque::new(),
             checks: VecDeque::new(),
             first_step: None,
+            last: (0, 0),
+            silent_since: None,
+            clearing: None,
             seed,
         }
     }
@@ -163,6 +176,18 @@ impl Controller {
             }
             _ => {}
         }
+        let was_clearing = self.clearing.is_some();
+        let clearing = self.mode == Mode::Steering && self.hopeless(now, estimate, seen, answered);
+        let world = &estimate.world;
+        if clearing {
+            self.calm = 0;
+            self.active.inflight_limit = Some(world.replicas.max(1));
+        } else if was_clearing && self.mode == Mode::Steering {
+            // That limit leaves free slots empty. It must not outlive its purpose, as it
+            // could when all plans look equally bad.
+            let slots = world.replicas.saturating_mul(world.slots_per_replica);
+            self.active.inflight_limit = Some(slots.max(1));
+        }
         let policies = candidates(
             &estimate.world,
             seen.extra_ready,
@@ -171,7 +196,7 @@ impl Controller {
         );
         self.seed = self.seed.wrapping_add(0x1000);
         let futures = explore(estimate, seen, &policies, &self.settings, self.seed);
-        if self.mode == Mode::Steering {
+        if self.mode == Mode::Steering && !clearing {
             self.active = self.choose(&futures, estimate);
         }
         let active = policies
@@ -193,6 +218,52 @@ impl Controller {
             active,
             check,
         }
+    }
+
+    /// Whether nobody has been answered for longer than clients wait, while the service
+    /// is busy with requests whose client has left. Then nothing is lost by letting
+    /// almost nobody in until those are gone.
+    ///
+    /// Plans cannot be relied on to do this. A limit that is too high keeps the number
+    /// inside constant, and then a service of any size would look the same from outside.
+    /// A wrong idea of its size would never be put right.
+    fn hopeless(
+        &mut self,
+        now: Micros,
+        estimate: &Estimate,
+        seen: &Observed,
+        answered: u64,
+    ) -> bool {
+        let (then, before) = std::mem::replace(&mut self.last, (now, answered));
+        let seconds = now.saturating_sub(then) as f64 / SECOND as f64;
+        let wanted = SILENCE * estimate.world.arrival_rate * seconds;
+        if answered.saturating_sub(before) as f64 >= wanted {
+            self.silent_since = None;
+            self.clearing = None;
+            return false;
+        }
+        let since = *self.silent_since.get_or_insert(then);
+        let gone = seen.inflight.iter().filter(|r| !r.client_waiting).count();
+        let inside = seen.inflight.len();
+        let hopeless = now.saturating_sub(since) > estimate.world.client_timeout + SECOND
+            && gone >= WORTH_CLEARING
+            && gone * 2 > inside;
+        if !hopeless {
+            self.clearing = None;
+            return false;
+        }
+        // Watching most of them leave has shown what the service can do. And once the
+        // queue is gone, the slow ones still being worked on are in nobody's way. Plan
+        // again from there.
+        let began = *self.clearing.get_or_insert(inside);
+        let world = &estimate.world;
+        let slots = world.replicas.saturating_mul(world.slots_per_replica) as usize;
+        if inside * 4 <= began || (inside <= slots && slots < began) {
+            self.clearing = None;
+            self.silent_since = Some(now);
+            return false;
+        }
+        true
     }
 
     fn choose(&mut self, futures: &[Future], estimate: &Estimate) -> Policy {
