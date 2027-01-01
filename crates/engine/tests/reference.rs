@@ -32,6 +32,7 @@ struct Slow {
     comebacks: Vec<(Micros, u64, u8)>,
     replicas_ready: Vec<Micros>,
     arrival: Option<Micros>,
+    arrival_time: f64,
     next_id: u64,
     order: u64,
     tokens: u32,
@@ -49,6 +50,7 @@ impl Slow {
             comebacks: vec![],
             replicas_ready: vec![],
             arrival: None,
+            arrival_time: 0.0,
             next_id: 0,
             order: 0,
             tokens: if p.retry_percent == Some(0) { 0 } else { 1000 },
@@ -61,7 +63,9 @@ impl Slow {
     fn plan_arrival(&mut self) {
         self.arrival = (self.w.arrival_rate > 0.0).then(|| {
             let u = uniform(self.seed, Purpose::Arrival, self.next_id, 0);
-            self.now + exponential(u, 1e6 / self.w.arrival_rate) as u64
+            // Accumulate absolute arrival times independently of the fast clock.
+            self.arrival_time += exponential(u, 1e6 / self.w.arrival_rate);
+            self.arrival_time as u64
         });
     }
     fn scale(&mut self) {

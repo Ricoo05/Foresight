@@ -53,6 +53,27 @@ fn zero_second_change_takes_effect_before_first_arrival() {
 }
 
 #[test]
+fn rate_is_not_inflated_by_rounding_each_interarrival() {
+    let world = World {
+        arrival_rate: 60_000.,
+        replicas: 0,
+        max_retries: 0,
+        ..normal()
+    };
+    let mut bad = 0;
+    for seed in 77101..77106 {
+        let mut sim = Sim::new(world, Policy::default(), seed);
+        sim.advance(10 * SECOND);
+        println!(
+            "seed={seed} expected=600000 observed={}",
+            sim.totals().arrivals
+        );
+        bad += usize::from(sim.totals().arrivals.abs_diff(600000) > 6000);
+    }
+    assert_eq!(bad, 0);
+}
+
+#[test]
 fn changed_fallback_does_not_score_an_obsolete_forecast() {
     let w = normal();
     let estimate = Estimate {

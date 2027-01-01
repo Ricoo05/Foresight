@@ -205,6 +205,8 @@ pub struct Sim {
     /// Clients waiting to try again: (when, id, attempt number).
     retries: BinaryHeap<Reverse<(Micros, u64, u8)>>,
     next_arrival: Micros,
+    /// Sub-microsecond phase of the Poisson process.
+    arrival_fraction: f64,
     next_id: u64,
     extra_ready: u8,
     starting: Vec<Micros>,
@@ -232,6 +234,7 @@ impl Sim {
             timers: VecDeque::new(),
             retries: BinaryHeap::new(),
             next_arrival: NEVER,
+            arrival_fraction: 0.0,
             next_id: 0,
             extra_ready: 0,
             starting: Vec::new(),
@@ -368,7 +371,8 @@ impl Sim {
             self.schedule_arrival();
         } else {
             // Waiting times have no memory, so the remaining wait just rescales.
-            let left = (self.next_arrival - self.now) as f64 * old / rate;
+            let left = ((self.next_arrival - self.now) as f64 + self.arrival_fraction) * old / rate;
+            self.arrival_fraction = left.fract();
             self.next_arrival = self.now.saturating_add(left as Micros);
         }
     }
@@ -524,9 +528,14 @@ impl Sim {
     fn schedule_arrival(&mut self) {
         self.next_arrival = if self.world.arrival_rate > 0.0 {
             let u = uniform(self.seed, Purpose::Arrival, self.next_id, 0);
-            let gap = exponential(u, SECOND as f64 / self.world.arrival_rate);
+            // Round the event time, not every gap. Discarding the fraction
+            // on every draw adds about 3% traffic at 60,000 requests/s.
+            let gap =
+                self.arrival_fraction + exponential(u, SECOND as f64 / self.world.arrival_rate);
+            self.arrival_fraction = gap.fract();
             self.now.saturating_add(gap as Micros)
         } else {
+            self.arrival_fraction = 0.0;
             NEVER
         };
     }
