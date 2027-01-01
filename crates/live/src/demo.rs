@@ -618,6 +618,9 @@ impl Backend {
         let task = tokio::spawn(async move {
             // Connections belong to this task, so they end when it does.
             let mut connections = JoinSet::new();
+            // Client cancellation must not kill this backend's work. Its
+            // own shutdown, however, must stop even detached jobs.
+            let (_lifetime, shutdown) = watch::channel(());
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
@@ -627,10 +630,17 @@ impl Backend {
                         };
                         let _ = stream.set_nodelay(true);
                         let work = work.clone();
+                        let shutdown = shutdown.clone();
                         let service = service_fn(move |req| {
                             let work = work.clone();
                             // Like most services, it does not notice that a reader left.
-                            let answer = tokio::spawn(async move { work.run(req).await });
+                            let mut stopped = shutdown.clone();
+                            let answer = tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = stopped.changed() => status(StatusCode::SERVICE_UNAVAILABLE),
+                                    response = work.run(req) => response,
+                                }
+                            });
                             async move {
                                 let failed = |_| status(StatusCode::INTERNAL_SERVER_ERROR);
                                 Ok::<_, Infallible>(answer.await.unwrap_or_else(failed))
@@ -684,4 +694,39 @@ impl tower_service::Service<hyper::Uri> for Impatient {
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn dropping_backend_cancels_jobs_even_if_clients_left() {
+        let mut leaked = 0;
+        for _ in 0..5 {
+            let slowness = Arc::new(Mutex::new(1_000.0));
+            let backend = Backend::start(Work::Store {
+                slowness: slowness.clone(),
+                seed: 1,
+            })
+            .await
+            .unwrap();
+            let mut client = TcpStream::connect(&backend.address).await.unwrap();
+            client
+                .write_all(b"GET /text/1 HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(client);
+            // Render work should survive a client disconnect, but never
+            // destruction of the entire backend.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(Arc::strong_count(&slowness), 2);
+            drop(backend);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            leaked += usize::from(Arc::strong_count(&slowness) != 1);
+        }
+        assert_eq!(leaked, 0);
+    }
 }
