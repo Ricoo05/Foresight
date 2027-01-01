@@ -118,7 +118,7 @@ async fn raw(address: &str, bytes: &[u8]) -> String {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let _ = stream.write_all(bytes).await;
     let mut out = Vec::new();
-    let _ = timeout(Duration::from_millis(1500), async {
+    let _ = timeout(Duration::from_secs(4), async {
         while stream.read_buf(&mut out).await.unwrap_or(0) > 0 {}
     })
     .await;
@@ -130,14 +130,21 @@ fn get(path: &str, extra: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-async fn settle(proxy: &Proxy) -> Counters {
-    for _ in 0..200 {
-        if proxy.inflight() == 0 {
-            break;
+/// Wait for something to happen. A busy computer may need far longer than usual, so
+/// tests wait for events and not for a time in which they ought to have happened.
+async fn until(what: &str, happened: impl Fn() -> bool) {
+    let wait = async {
+        while !happened() {
+            sleep(Duration::from_millis(5)).await;
         }
-        sleep(Duration::from_millis(20)).await;
+    };
+    if timeout(Duration::from_secs(60), wait).await.is_err() {
+        panic!("never happened: {what}");
     }
-    assert_eq!(proxy.inflight(), 0, "something is still inside");
+}
+
+async fn settle(proxy: &Proxy) -> Counters {
+    until("nothing is left inside", || proxy.inflight() == 0).await;
     let c = proxy.counters();
     assert_eq!(
         c.attempts,
@@ -177,20 +184,19 @@ async fn requests_pass_through_without_connection_headers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_leaves_still_counts_for_as_long_as_the_work_usually_takes() {
     let slow = World {
-        service_mean: 600 * MILLI,
+        service_mean: 2 * SECOND,
         ..world()
     };
     let s = setup_for(slow, Policy::default()).await;
     let mut stream = TcpStream::connect(&s.address).await.unwrap();
     stream
-        .write_all(&get("/wait/600", "x-request-id: a\r\n"))
+        .write_all(&get("/wait/2000", "x-request-id: a\r\n"))
         .await
         .unwrap();
-    sleep(Duration::from_millis(150)).await;
+    until("the request is at work", || s.hits.load(Relaxed) == 1).await;
     drop(stream);
-    sleep(Duration::from_millis(150)).await;
+    until("the visitor is gone", || s.proxy.counters().hung_up == 1).await;
     assert_eq!(s.proxy.inflight(), 1, "the backend is still busy");
-    assert_eq!(s.proxy.counters().hung_up, 1);
     let seen = s.proxy.look().seen;
     assert!(!seen.inflight[0].client_waiting);
     assert_eq!((seen.failures.len(), seen.failures[0].attempt), (1, 0));
@@ -306,11 +312,7 @@ async fn an_old_answer_does_not_make_a_new_replica_look_idle() {
         let address = s.address.clone();
         tokio::spawn(async move { raw(&address, &get(path, "")).await })
     };
-    let inside = async |count: u32| {
-        while s.proxy.inflight() != count {
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
+    let inside = async |count| until("so many inside", || s.proxy.inflight() == count).await;
     let old = ask("/wait/400");
     inside(1).await;
     s.proxy.remove_replica(0);
@@ -351,9 +353,7 @@ async fn late_bad_news_does_not_take_a_new_replica_down() {
         } else {
             let address = s.address.clone();
             tokio::spawn(async move { raw(&address, &get("/", "")).await });
-            while s.proxy.inflight() == 0 {
-                sleep(Duration::from_millis(5)).await;
-            }
+            until("it is inside", || s.proxy.inflight() == 1).await;
         }
         s.proxy.remove_replica(first);
         s.proxy.add_replica(origin(&upstream), false);
@@ -381,11 +381,8 @@ async fn nothing_stays_inside_after_a_replica_is_removed() {
             s.proxy.remove_replica(id);
         };
         tokio::join!(crowd(&s.address, 2, 2), remove);
-        let end = std::time::Instant::now() + Duration::from_secs(10);
-        while s.proxy.inflight() > 0 && std::time::Instant::now() < end {
-            sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(s.proxy.inflight(), 0, "removed after {after} ms");
+        let case = format!("nothing is inside, removed after {after} ms");
+        until(&case, || s.proxy.inflight() == 0).await;
     };
     tokio::join!(check(900), check(1200), check(1500), check(1800));
 }
@@ -402,14 +399,7 @@ async fn it_keeps_asking_whether_a_website_drops_abandoned_requests() {
     crowd(&s.address, 2, 7).await;
     assert!(!s.proxy.notices_departures());
     // What came before the change is still worked on to the end.
-    let empty = async {
-        while s.proxy.inflight() > 0 {
-            sleep(Duration::from_millis(20)).await;
-        }
-    };
-    timeout(Duration::from_secs(15), empty)
-        .await
-        .expect("empty");
+    settle(&s.proxy).await;
     drops.store(true, Relaxed);
     crowd(&s.address, 2, 15).await;
     look.abort();
@@ -443,10 +433,10 @@ async fn limits_refuse_politely_and_exactly() {
     let slow: Vec<_> = (0..2)
         .map(|_| {
             let address = s.address.clone();
-            tokio::spawn(async move { raw(&address, &get("/wait/500", "")).await })
+            tokio::spawn(async move { raw(&address, &get("/wait/1000", "")).await })
         })
         .collect();
-    sleep(Duration::from_millis(200)).await;
+    until("both are inside", || s.proxy.inflight() == 2).await;
     let reply = raw(&s.address, &get("/", "x-request-id: b\r\n")).await;
     assert!(
         reply.starts_with("HTTP/1.1 503") && reply.contains("too busy"),
@@ -468,7 +458,7 @@ async fn a_dead_backend_gives_an_error_not_a_hang() {
     let s = setup(Policy::default()).await;
     let address = s.address.clone();
     let caught = tokio::spawn(async move { raw(&address, &get("/wait/5000", "")).await });
-    sleep(Duration::from_millis(200)).await;
+    until("the request is at work", || s.hits.load(Relaxed) == 1).await;
     s.backend.abort();
     let reply = timeout(Duration::from_secs(1), caught)
         .await
@@ -643,14 +633,17 @@ async fn every_request_is_accounted_for_under_chaos() {
 async fn stopping_finishes_what_was_started() {
     let s = setup(Policy::default()).await;
     let address = s.address.clone();
-    let last = tokio::spawn(async move { raw(&address, &get("/wait/600", "")).await });
-    sleep(Duration::from_millis(200)).await;
+    let last = tokio::spawn(async move { raw(&address, &get("/wait/1200", "")).await });
+    until("the request is at work", || s.hits.load(Relaxed) == 1).await;
     s.stop.send(true).unwrap();
-    sleep(Duration::from_millis(100)).await;
-    assert!(
-        TcpStream::connect(&s.address).await.is_err(),
-        "no new connections"
-    );
+    let closed = async {
+        while TcpStream::connect(&s.address).await.is_ok() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("no new connections");
     assert!(last.await.unwrap().starts_with("HTTP/1.1 200"));
 }
 
@@ -705,13 +698,17 @@ async fn break_the_planner(fault: Fault, reason: Reason) {
     assert_eq!(steering.mode().1, None);
 }
 
-/// Send a request and hang up after a moment.
-async fn give_up(address: &str, bytes: &[u8]) {
-    let mut stream = TcpStream::connect(address).await.unwrap();
+/// Send a request and hang up as soon as it is inside.
+async fn give_up(s: &Setup, bytes: &[u8]) {
+    let before = s.proxy.counters();
+    let mut stream = TcpStream::connect(&s.address).await.unwrap();
     stream.write_all(bytes).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
+    until("it is inside", || {
+        s.proxy.counters().attempts > before.attempts
+    })
+    .await;
     drop(stream);
-    sleep(Duration::from_millis(100)).await;
+    until("it is gone", || s.proxy.counters().hung_up > before.hung_up).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -725,7 +722,7 @@ async fn pressing_refresh_is_a_second_try_but_two_visitors_are_not() {
     assert_eq!(settle(&s.proxy).await.arrivals, 2);
     // Leaving and asking again is a second try, unless it is another browser,
     // or another page.
-    give_up(&s.address, &one).await;
+    give_up(&s, &one).await;
     raw(&s.address, &two).await;
     raw(&s.address, &get("/", "user-agent: one\r\n")).await;
     assert_eq!(settle(&s.proxy).await.arrivals, 5);
@@ -740,12 +737,12 @@ async fn colleagues_behind_one_address_are_not_one_person_pressing_refresh() {
     let page = get("/wait/300", "");
     tokio::join!(raw(&s.address, &page), raw(&s.address, &page));
     for _ in 0..3 {
-        give_up(&s.address, &page).await;
+        give_up(&s, &page).await;
     }
     assert_eq!(settle(&s.proxy).await.arrivals, 5);
     // A program that names its requests is still believed.
     let named = get("/wait/300", "x-request-id: a\r\n");
-    give_up(&s.address, &named).await;
+    give_up(&s, &named).await;
     raw(&s.address, &named).await;
     let c = settle(&s.proxy).await;
     assert_eq!((c.arrivals, c.attempts), (6, 7), "{c:?}");
@@ -759,6 +756,7 @@ async fn streams_and_downloads_do_not_fill_the_service() {
     })
     .await;
     for (path, after) in [("/events", 200), ("/download", 800)] {
+        let before = s.hits.load(Relaxed);
         let address = s.address.clone();
         let open = tokio::spawn(async move {
             let mut stream = TcpStream::connect(address).await.unwrap();
@@ -767,6 +765,7 @@ async fn streams_and_downloads_do_not_fill_the_service() {
             stream.read_to_string(&mut all).await.unwrap();
             all
         });
+        until("it has begun", || s.hits.load(Relaxed) == before + 1).await;
         sleep(Duration::from_millis(after)).await;
         s.proxy.look();
         assert_eq!(s.proxy.inflight(), 0, "{path} still counts");

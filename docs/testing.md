@@ -110,6 +110,10 @@ All are fixed, and each has a test unless noted.
 
 - One planted bug made the learner loop for ever, and the script waited with it. It now
   has a time limit.
+- Tests of the proxy slept for a moment and took for granted that something had happened
+  by then. On a busy computer one failed for no fault of the proxy. They now wait for the
+  event itself, and passed 32 times over on a computer's slow cores.
+- A browser test forgot that Foresight may add a replica of its own.
 - A browser test looked for a refused choice after the page had already put it back.
 - Planted bugs first showed three gaps: retry counts that expire, the spread of
   service times, and capacity in the scaled-down copy. Each now has a test.
