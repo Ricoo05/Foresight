@@ -90,7 +90,9 @@ test('every control answers at once, sends while it moves, and ends where it was
     }
     await expect.poll(async () => (await held())[key]).toBe(value)
   }
-  await expect(lane(page, 'Foresight')).toContainText('2')
+  await expect(lane(page, 'No protection')).toContainText('2 replicas')
+  // With this much traffic Foresight may have added one of its own.
+  await expect(lane(page, 'Foresight')).toContainText(/[23] replicas/)
   const changes = await page.locator('.log li', { hasText: 'Traffic set to' }).count()
   expect(changes, 'one drag is one line in the log').toBeLessThanOrEqual(2)
 })
