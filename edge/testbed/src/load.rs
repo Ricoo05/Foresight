@@ -37,6 +37,7 @@ enum Person {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Arrival {
+    visitor: usize,
     due: Duration,
     person: Person,
     jitter: u64,
@@ -69,6 +70,7 @@ pub fn plan(options: &Options) -> Vec<Arrival> {
             _ => Person::Reader,
         };
         result.push(Arrival {
+            visitor: result.len() + 1,
             due: Duration::from_secs_f64(time),
             person,
             jitter: random.next() % 50,
@@ -122,6 +124,7 @@ async fn visit(arrival: Arrival, start: Instant, client: Upstream, target: Targe
     let mut path = "/";
     let mut reason = "arrival";
     let visitor = arrival.person;
+    let target = target.with_visitor(arrival.visitor);
     loop {
         sleep_until(due).await;
         let wait = match visitor {

@@ -25,3 +25,9 @@ A Poisson process drives new visits independently of completions. A compressed d
 * `p50_ms`, `p95_ms` and `p99_ms` measure completed answers from scheduled start through the last byte. Empty distributions return null. `max_launch_lag_ms` shows scheduler delay.
 * `timeline` bins arrivals by scheduled time and outcomes by completion. Tail buckets marked `draining` include follow-ups after primary arrivals stop.
 * `near_zero_seconds` counts active seconds when answers fell below 10% of primary visits. `recovery_seconds` measures from restoration until the end of the first complete active second with visits and at least 80% as many answers. Null means no restoration or no observed recovery.
+
+## Visitor identity and learning from a cold start
+
+Four out of five visitors have a distinct session cookie. Every fifth visitor uses the same browser and address without a cookie to simulate an office. Refreshes, retries and asset requests keep the original identity.
+
+Use `--scenario early-slowdown` to triple service time after 10% of the run or five seconds, whichever comes first. The slowdown lasts for 15% of the run.

@@ -81,21 +81,46 @@ impl Capacity {
 // All requests, including control traffic and proxy forwarding, cross this
 // boundary. Never accept a hostname that can resolve differently on reuse.
 #[derive(Clone)]
-pub struct Target(Site);
+pub struct Target {
+    site: Site,
+    visitor: Option<usize>,
+}
 
 impl Target {
+    pub fn with_visitor(mut self, visitor: usize) -> Self {
+        self.visitor = Some(visitor);
+        self
+    }
+
+    fn identify(&self, request: &mut Request<Body>) {
+        let Some(visitor) = self.visitor else { return };
+        let headers = request.headers_mut();
+        headers.insert(
+            "user-agent",
+            http::HeaderValue::from_static("TestbedBrowser/1.0"),
+        );
+        // One in five visitors shares an office address and browser with no session cookie.
+        if !visitor.is_multiple_of(5) {
+            headers.insert("cookie", format!("session={visitor}").parse().unwrap());
+        }
+    }
+
     fn local(addr: SocketAddr) -> Result<Self, BoxError> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(format!("refusing non-loopback or zero-port target {addr}").into());
         }
-        Ok(Self(format!("http://{addr}").parse()?))
+        Ok(Self {
+            site: format!("http://{addr}").parse()?,
+            visitor: None,
+        })
     }
 
     pub async fn get(&self, client: &Upstream, path: &str) -> Result<Response<Body>, BoxError> {
-        let req = Request::get(path)
-            .header("host", self.0.host_header())
+        let mut req = Request::get(path)
+            .header("host", self.site.host_header())
             .body(Empty::<Bytes>::new().map_err(Into::into).boxed_unsync())?;
-        Ok(client.send(&self.0, req).await?)
+        self.identify(&mut req);
+        Ok(client.send(&self.site, req).await?)
     }
 }
 
@@ -188,7 +213,7 @@ impl Front {
                 let (stop, rx) = watch::channel(false);
                 let upstream = client.clone();
                 let task = tokio::spawn(door.serve(
-                    move |visit| passthrough(visit, upstream.clone(), site.0.clone()),
+                    move |visit| passthrough(visit, upstream.clone(), site.site.clone()),
                     rx,
                 ));
                 Ok(Self {
@@ -209,7 +234,7 @@ impl Front {
                 let args = shell_words::split(template)?
                     .into_iter()
                     .map(|arg| {
-                        arg.replace("{site}", &format!("http://{}", site.0.authority()))
+                        arg.replace("{site}", &format!("http://{}", site.site.authority()))
                             .replace("{listen}", &addr.to_string())
                             .replace("{page}", &page_port)
                     })
@@ -297,6 +322,44 @@ mod tests {
             assert_eq!(site.target.get(&client, "/").await?.status(), 200);
             site.stop().await?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refreshes_keep_identity_and_office_visitors_share_it() -> Result<(), BoxError> {
+        let door = Door::open("127.0.0.1:0", None).await?;
+        let addr = door.local_addr();
+        let target = Target::local(addr)?;
+        let (stop, rx) = watch::channel(false);
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(door.serve(
+            move |v| {
+                sent.send(v.request.headers().clone()).unwrap();
+                async { Response::new(Empty::<Bytes>::new().map_err(Into::into).boxed_unsync()) }
+            },
+            rx,
+        ));
+        let client = Upstream::new(Default::default());
+        for visitor in [1, 1, 2, 5, 10] {
+            target
+                .clone()
+                .with_visitor(visitor)
+                .get(&client, "/")
+                .await?;
+        }
+        let mut identities = vec![];
+        for _ in 0..5 {
+            let h = received.try_recv()?;
+            assert!(h.contains_key("user-agent"));
+            assert!(!h.contains_key("x-request-id"));
+            identities.push((h["user-agent"].clone(), h.get("cookie").cloned()));
+        }
+        assert_eq!(identities[0], identities[1]);
+        assert_ne!(identities[0], identities[2]);
+        assert_eq!(identities[3], identities[4]);
+        assert!(identities[3].1.is_none());
+        stop.send(true)?;
+        server.await?;
         Ok(())
     }
 
