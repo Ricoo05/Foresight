@@ -33,9 +33,8 @@ Push small steps, so that nothing is lost if you have to stop.
 - `foresight protect <site>... --listen <address> --port <dashboard port>` over plain
   HTTP, with a live page for the website. `--port` may be left out or 0.
 - Runs on `edge/testbed` at c2b3150, short slowdown, 60 s, seed 1, answers out of
-  attempts: node-db 49% direct and 83% through Foresight, thread-pool 38% and 76%.
-  Seconds of near silence: 25 and 1, 33 and 3. Recovery: 22 s and 2 s, 29 s and 2 s.
-  One run each on a busy laptop.
+  attempts: node-db 47% direct and 84% through Foresight, thread-pool 21% and 82%.
+  Seconds of near silence: 26 and 0, 45 and 0. One run each.
 
 ## Doing
 

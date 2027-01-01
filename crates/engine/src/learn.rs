@@ -25,8 +25,9 @@ const FADE: f64 = 0.999;
 /// change, but a small change is likelier than a huge one.
 const CHANGE_LOSS: f64 = 3.0;
 const CHANGE_SCALE: f64 = 2.0;
-/// Sizes this close to the best one are still believable.
-const BELIEVABLE: f64 = 4.0;
+/// Sizes this close to the best one are still believable. At 4, one quiet service in
+/// a thousand was underrated by bad luck. At 8, a service with one slot was overrated.
+const BELIEVABLE: f64 = 6.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Slice {

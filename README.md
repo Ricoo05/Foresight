@@ -42,19 +42,54 @@ limit for the situation it is in.
 **On real sockets.** The database is made four times slower for 8 seconds, and the
 service is watched for 28. Average of six runs:
 
-@LIVE@
+| | Requests answered | Seconds of near silence |
+| --- | ---: | ---: |
+| No protection | 3% (3 to 3) | 26.4 |
+| Fixed limits | 74% (73 to 77) | 6.3 |
+| Foresight | 82% (80 to 84) | 0.7 |
 
-**In simulation.** @RUNS@ runs: eight situations, five kinds of protection, @SEEDS@ random seeds
-each. The numbers are the percentage of requests answered.
+**In front of websites it was told nothing about.** A small Node site and a small
+Python site become three times slower for 9 seconds of a minute. Visitors arrive
+whether or not the site keeps up, and some refresh or retry. One run each:
 
-@TABLE@
+| | Alone | Through Foresight |
+| --- | ---: | ---: |
+| Node: requests answered | 47% | 84% |
+| Node: seconds of near silence | 26 | 0 |
+| Node: seconds to recover | 22 | 2 |
+| Python: requests answered | 21% | 82% |
+| Python: seconds of near silence | 45 | 0 |
+| Python: seconds to recover | did not | 2 |
+
+**In simulation.** 960 runs: eight situations, six kinds of protection, 20 random
+seeds each. The numbers are the percentage of requests answered.
+
+| | No protection | Fixed limits | Adaptive limit | Foresight | Foresight, no extra replicas | Foresight, told nothing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Steady | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ |
+| Short slowdown | 22.9 | 92.2 | 93.5 | 94.7 | 94.9 | 93.8 |
+| Long slowdown | 24.0 | 52.5 | 78.7 | 90.7 | 82.1 | 80.7 |
+| Traffic spike | 24.4 | 93.6 | 92.5 | 96.2 | 93.9 | 91.2 |
+| Lasting growth | 19.0 | 85.2 | 74.5 | 99.1 | 85.2 | 83.6 |
+| Replica dies | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ | 99.9+ |
+| Eager clients | 22.9 | 95.0 | 95.5 | 97.3 | 97.8 | 96.8 |
+| Repeated blips | 22.9 | 89.8 | 91.4 | 91.5 | 92.9 | 91.8 |
 
 "Adaptive limit" is a limit that shrinks on timeouts and grows when full, the
 self-adjusting kind found in common libraries.
 
+"Told nothing" is what `foresight protect` does: it starts without knowing the
+service's speed, size or retry habits, and cannot add replicas.
+
 What the table also shows:
 
-@NOTES@
+- In most situations good fixed limits are close. The large gains are in long
+  slowdowns and lasting growth, and in growth they come from adding a replica.
+- Told nothing, Foresight does a little worse than fixed limits chosen by someone who
+  knew the service in two situations: traffic spikes and lasting growth.
+- In short slowdowns Foresight answers slightly fewer requests when it may add
+  replicas, and the extra ones cost money.
+- When one of three replicas dies, the other two manage. Foresight adds one anyway.
 
 Raw results are in [`results`](results). To repeat them:
 
@@ -64,7 +99,25 @@ python3 scripts/live_outage.py
 OUT=results/trials.jsonl ./target/release/foresight-trials 20
 ```
 
-## Protect a service of your own
+## Protect your own website
+
+```bash
+cargo run --release -p foresight -- protect http://localhost:3000 --listen 0.0.0.0:8080
+```
+
+Send visitors to port 8080 and watch the live page at <http://127.0.0.1:7070>. Repeat
+the address for each copy of the site. It works with any language or framework,
+because it only sees requests go in and answers come out.
+
+For the first ten seconds and fifty answers it only watches. After that it limits
+what goes in when it foresees trouble. People who are turned away see a short page
+that tries again by itself, and programs get a `503` with `retry-after`.
+
+It protects a website only if you run it in front of that website.
+
+### With numbers
+
+If you know the service, you can describe a normal day instead:
 
 ```bash
 cargo run --release -p foresight -- proxy --listen 127.0.0.1:8080 \
@@ -75,8 +128,10 @@ cargo run --release -p foresight -- proxy --listen 127.0.0.1:8080 \
 The numbers describe a normal day. They are the starting point and the source of
 the fallback limits. Foresight measures the real values as it runs.
 
-Two headers improve its view. If clients send the same `x-request-id` or
-`idempotency-key` on each try, retries are recognised. If the service reports its
+Two headers improve its view in both cases. If clients send the same `x-request-id` or
+`idempotency-key` on each try, retries are recognised.
+Without them, the same page asked for by the same browser after a failure counts as a
+refresh. If the service reports its
 own time in `server-timing`, queueing is not mistaken for work.
 
 ## When the planner fails
@@ -88,13 +143,17 @@ returns once its predictions are right again.
 ## Limits of this project
 
 - It is a working demonstration, not something proven in production.
-- It speaks HTTP/1.1 without TLS, and runs as a single instance.
+- It speaks HTTP/1.1 without TLS or WebSockets so far, and runs as a single instance.
 - It assumes one pool of similar replicas and a steady mix of requests. Very
   different kinds of request behind one proxy would make its estimates poor.
+- It learns a site's size only by seeing it struggle. Until then it assumes that the
+  site can do twice what it has already done.
+- After a freeze of about a second, one site in a hundred was judged too small in tests,
+  and might turn visitors away for a while without need.
 - In your own service it sets limits and retry budgets. Adding replicas works only
   in the demo, where it controls them.
 - It predicts from current conditions. It cannot foresee a cause that has not begun.
-- Planning uses up to four CPU cores for about @PLAN@ ms, twice a second.
+- Planning uses up to four CPU cores for about 13 ms, twice a second.
 
 ## How it is built and tested
 
