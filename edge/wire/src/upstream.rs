@@ -141,3 +141,6 @@ fn send_error(e: hyper_util::client::legacy::Error) -> SendError {
         SendError::Broken(description)
     }
 }
+
+#[cfg(test)]
+mod properties;
