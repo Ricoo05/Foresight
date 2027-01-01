@@ -98,10 +98,14 @@ impl Controller {
     pub fn set_fixed(&mut self, fixed: Policy) {
         self.fixed = fixed;
         if self.mode == Mode::Fallback {
-            self.active = Policy {
+            let updated = Policy {
                 extra_replicas: self.active.extra_replicas,
                 ..fixed
             };
+            if updated != self.active {
+                self.promises.clear();
+                self.active = updated;
+            }
         }
     }
 

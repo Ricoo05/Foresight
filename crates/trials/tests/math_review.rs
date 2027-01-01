@@ -51,3 +51,24 @@ fn zero_second_change_takes_effect_before_first_arrival() {
     println!("zero load at t=0, arrivals {counts:?}");
     assert_eq!(counts, vec![0; 5]);
 }
+
+#[test]
+fn changed_fallback_does_not_score_an_obsolete_forecast() {
+    let w = normal();
+    let estimate = Estimate {
+        world: w,
+        arrival_error: 0.,
+        service_error: 0.,
+    };
+    let mut c = Controller::new(settings(), Controller::fixed_limits(&w), 77101);
+    c.stand_down();
+    c.step(0, &estimate, &Observed::default(), 0);
+    c.step(11 * SECOND, &estimate, &Observed::default(), 0);
+    c.set_fixed(Policy {
+        inflight_limit: Some(1),
+        ..Policy::default()
+    });
+    let d = c.step(12 * SECOND, &estimate, &Observed::default(), 20);
+    println!("new fixed {:?} check {:?}", d.policy, d.check);
+    assert!(d.check.is_none());
+}
