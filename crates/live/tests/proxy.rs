@@ -1,0 +1,462 @@
+//! The proxy against real sockets, rude clients and broken backends.
+
+use foresight::proxy::{Counters, Proxy};
+use foresight::steer::{Fault, Reason, Steering};
+use foresight_engine::draw::{Purpose, uniform};
+use foresight_engine::{Controller, MILLI, Mode, Policy, SECOND, Settings, Spread, World};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+
+fn world() -> World {
+    World {
+        arrival_rate: 50.0,
+        service_mean: 20 * MILLI,
+        spread: Spread::LogNormal(0.5),
+        replicas: 1,
+        slots_per_replica: 4,
+        queue_per_replica: 100,
+        client_timeout: SECOND,
+        max_retries: 3,
+        retry_chance: 1.0,
+        backoff: 100 * MILLI,
+        boot_time: SECOND,
+    }
+}
+
+/// A backend in a few lines: waits as long as the path says, then echoes the request.
+async fn backend(hits: Arc<AtomicU32>) -> (String, tokio::task::AbortHandle) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let mut open = tokio::task::JoinSet::new();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let hits = hits.clone();
+            open.spawn(async move {
+                let mut seen = Vec::new();
+                loop {
+                    let end = loop {
+                        if let Some(i) = seen.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4 }
+                        if stream.read_buf(&mut seen).await.unwrap_or(0) == 0 { return }
+                    };
+                    hits.fetch_add(1, Relaxed);
+                    let head = String::from_utf8_lossy(&seen[..end]).to_string();
+                    seen.drain(..end);
+                    let path = head.split(' ').nth(1).unwrap_or("/").to_string();
+                    let ms = path.trim_start_matches("/wait/").parse().unwrap_or(0);
+                    sleep(Duration::from_millis(ms)).await;
+                    let (status, body) = match path.as_str() {
+                        "/fail" => ("500 Broken", head),
+                        "/big" => ("200 OK", "x".repeat(3_000_000)),
+                        _ => ("200 OK", head),
+                    };
+                    let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: keep-alive\r\nkeep-alive: timeout=9\r\n\r\n{body}", body.len());
+                    if stream.write_all(reply.as_bytes()).await.is_err() { return }
+                }
+            });
+        }
+    });
+    (address, task.abort_handle())
+}
+
+struct Setup {
+    proxy: Arc<Proxy>,
+    address: String,
+    hits: Arc<AtomicU32>,
+    backend: tokio::task::AbortHandle,
+    stop: watch::Sender<bool>,
+}
+
+async fn setup(policy: Policy) -> Setup {
+    let hits = Arc::new(AtomicU32::new(0));
+    let (upstream, backend) = backend(hits.clone()).await;
+    let proxy = Proxy::new(world(), policy);
+    proxy.add_replica(upstream, false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, stopping) = watch::channel(false);
+    tokio::spawn(proxy.clone().serve(listener, stopping));
+    Setup {
+        proxy,
+        address,
+        hits,
+        backend,
+        stop,
+    }
+}
+
+/// Send raw bytes and read until the other side closes or goes quiet.
+async fn raw(address: &str, bytes: &[u8]) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    let mut out = Vec::new();
+    let _ = timeout(Duration::from_millis(1500), async {
+        while stream.read_buf(&mut out).await.unwrap_or(0) > 0 {}
+    })
+    .await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn get(path: &str, extra: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nhost: example.test\r\nconnection: close\r\n{extra}\r\n")
+        .into_bytes()
+}
+
+async fn settle(proxy: &Proxy) -> Counters {
+    for _ in 0..200 {
+        if proxy.inflight() == 0 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(proxy.inflight(), 0, "something is still inside");
+    let c = proxy.counters();
+    assert_eq!(
+        c.attempts,
+        c.answered + c.refused + c.hung_up + c.errors,
+        "{c:?}"
+    );
+    assert!(c.wasted <= c.hung_up, "{c:?}");
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_pass_through_without_connection_headers() {
+    let s = setup(Policy::default()).await;
+    let reply = raw(
+        &s.address,
+        &get(
+            "/hello?a=1",
+            "x-mine: yes\r\nte: trailers\r\nproxy-authorization: secret\r\n",
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        reply.contains("GET /hello?a=1")
+            && reply.contains("x-mine: yes")
+            && reply.contains("host: example.test"),
+        "{reply}"
+    );
+    assert!(
+        !reply.contains("secret") && !reply.contains("trailers") && !reply.contains("timeout=9"),
+        "{reply}"
+    );
+    assert_eq!(settle(&s.proxy).await.answered, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_still_counts_until_the_work_is_done() {
+    let s = setup(Policy::default()).await;
+    let mut stream = TcpStream::connect(&s.address).await.unwrap();
+    stream
+        .write_all(&get("/wait/600", "x-request-id: a\r\n"))
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(150)).await;
+    drop(stream);
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(s.proxy.inflight(), 1, "the backend is still busy");
+    assert_eq!(s.proxy.counters().hung_up, 1);
+    let seen = s.proxy.look().seen;
+    assert!(!seen.inflight[0].client_waiting);
+    assert_eq!((seen.failures.len(), seen.failures[0].attempt), (1, 0));
+    // The same client returns. That is a retry, not a new request.
+    assert!(
+        raw(&s.address, &get("/", "x-request-id: a\r\n"))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.arrivals, c.attempts, c.answered, c.wasted), (1, 2, 1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_in_the_middle_of_a_large_answer_is_noticed() {
+    let s = setup(Policy::default()).await;
+    let mut stream = TcpStream::connect(&s.address).await.unwrap();
+    stream.write_all(&get("/big", "")).await.unwrap();
+    let mut some = [0u8; 1000];
+    stream.read_exact(&mut some).await.unwrap();
+    drop(stream);
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.answered, c.hung_up), (0, 1), "{c:?}");
+    assert_eq!(
+        raw(&s.address, &get("/big", "")).await.matches('x').count(),
+        3_000_000
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_refuse_politely_and_exactly() {
+    let s = setup(Policy {
+        retry_percent: Some(0),
+        inflight_limit: Some(2),
+        ..Policy::default()
+    })
+    .await;
+    let slow: Vec<_> = (0..2)
+        .map(|_| {
+            let address = s.address.clone();
+            tokio::spawn(async move { raw(&address, &get("/wait/500", "")).await })
+        })
+        .collect();
+    sleep(Duration::from_millis(200)).await;
+    let reply = raw(&s.address, &get("/", "x-request-id: b\r\n")).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 503") && reply.contains("too busy"),
+        "{reply}"
+    );
+    for task in slow {
+        assert!(task.await.unwrap().starts_with("HTTP/1.1 200"))
+    }
+    let reply = raw(&s.address, &get("/", "x-request-id: b\r\n")).await;
+    assert!(
+        reply.starts_with("HTTP/1.1 503") && reply.contains("too many retries"),
+        "{reply}"
+    );
+    assert_eq!(settle(&s.proxy).await.refused, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_backend_gives_an_error_not_a_hang() {
+    let s = setup(Policy::default()).await;
+    let address = s.address.clone();
+    let caught = tokio::spawn(async move { raw(&address, &get("/wait/5000", "")).await });
+    sleep(Duration::from_millis(200)).await;
+    s.backend.abort();
+    let reply = timeout(Duration::from_secs(1), caught)
+        .await
+        .expect("must not hang")
+        .unwrap();
+    assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+    assert!(
+        raw(&s.address, &get("/", ""))
+            .await
+            .starts_with("HTTP/1.1 502")
+    );
+    assert!(
+        raw(&s.address, &get("/", ""))
+            .await
+            .contains("no backend is up")
+    );
+    assert_eq!(settle(&s.proxy).await.errors, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ambiguous_or_broken_requests_never_reach_the_backend() {
+    let s = setup(Policy::default()).await;
+    let bad: [&[u8]; 9] = [
+        b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\nhello!",
+        b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: -1\r\n\r\n",
+        b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked, identity\r\n\r\n0\r\n\r\n",
+        b"GET / HTTP/9.9\r\n\r\n",
+        b"GET /\x00 HTTP/1.1\r\nhost: a\r\n\r\n",
+        b"GET / HTTP/1.1\r\nbad header: x\r\n\r\n",
+        b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03",
+        b"\r\n\r\n\r\n\r\n",
+        b"NOT HTTP AT ALL\r\n\r\n",
+    ];
+    for bytes in bad {
+        let reply = raw(&s.address, bytes).await;
+        assert!(
+            reply.is_empty() || reply.starts_with("HTTP/1.1 4"),
+            "{:?} got {reply}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    let huge = get("/", &format!("x-big: {}\r\n", "a".repeat(2_000_000)));
+    let reply = raw(&s.address, &huge).await;
+    assert!(
+        reply.is_empty() || reply.starts_with("HTTP/1.1 4"),
+        "{reply}"
+    );
+    assert_eq!(s.hits.load(Relaxed), 0);
+    assert!(
+        raw(&s.address, &get("/", ""))
+            .await
+            .starts_with("HTTP/1.1 200"),
+        "still working afterwards"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_bytes_do_no_harm() {
+    let s = setup(Policy::default()).await;
+    let template = b"POST /wait/1 HTTP/1.1\r\nhost: a\r\nx-request-id: q\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbody".to_vec();
+    let tasks: Vec<_> = (0..1500u64)
+        .map(|i| {
+            let (address, mut bytes) = (s.address.clone(), template.clone());
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(i / 2)).await;
+                for k in 0..1 + i % 4 {
+                    let r = |p| uniform(i, p, k, 0);
+                    let at = (r(Purpose::Service) * bytes.len() as f64) as usize;
+                    match i % 3 {
+                        0 => bytes[at] = (r(Purpose::Retry) * 256.0) as u8,
+                        1 => {
+                            bytes.remove(at);
+                        }
+                        _ => bytes.insert(at, (r(Purpose::Retry) * 256.0) as u8),
+                    }
+                }
+                let Ok(mut stream) = TcpStream::connect(&address).await else {
+                    return;
+                };
+                let _ = stream.write_all(&bytes).await;
+                let _ = stream.shutdown().await;
+                let mut out = Vec::new();
+                let _ = timeout(Duration::from_millis(500), stream.read_to_end(&mut out)).await;
+            })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap()
+    }
+    settle(&s.proxy).await;
+    assert!(
+        raw(&s.address, &get("/", ""))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_request_is_accounted_for_under_chaos() {
+    let s = setup(Policy {
+        inflight_limit: Some(60),
+        retry_percent: Some(20),
+        ..Policy::default()
+    })
+    .await;
+    let (second, _b) = backend(Arc::default()).await;
+    let second = s.proxy.add_replica(second, true);
+    tokio::spawn(s.proxy.clone().probe());
+    let tasks: Vec<_> = (0..1500u64)
+        .map(|i| {
+            let address = s.address.clone();
+            tokio::spawn(async move {
+                let r = |p| uniform(7, p, i, 0);
+                sleep(Duration::from_millis((r(Purpose::Arrival) * 2000.0) as u64)).await;
+                let path = if i % 11 == 0 {
+                    "/fail".into()
+                } else {
+                    format!("/wait/{}", (r(Purpose::Service) * 120.0) as u64)
+                };
+                for _ in 0..3 {
+                    let Ok(mut stream) = TcpStream::connect(&address).await else {
+                        return;
+                    };
+                    let _ = stream
+                        .write_all(&get(&path, &format!("x-request-id: {i}\r\n")))
+                        .await;
+                    let mut out = Vec::new();
+                    let patience = Duration::from_millis((r(Purpose::Backoff) * 150.0) as u64);
+                    if timeout(patience, stream.read_to_end(&mut out))
+                        .await
+                        .is_ok()
+                        && out.starts_with(b"HTTP/1.1 200")
+                    {
+                        return;
+                    }
+                }
+            })
+        })
+        .collect();
+    sleep(Duration::from_millis(900)).await;
+    for step in 0..40u32 {
+        s.proxy.set_policy(Policy {
+            inflight_limit: Some(5 + step * 3),
+            retry_percent: Some(20),
+            ..Policy::default()
+        });
+        s.proxy.look();
+        if step == 20 {
+            s.backend.abort()
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    for t in tasks {
+        t.await.unwrap()
+    }
+    let c = settle(&s.proxy).await;
+    assert!(
+        c.answered > 100 && c.hung_up > 100 && c.refused > 10 && c.errors > 10,
+        "{c:?}"
+    );
+    // A client can give up at the very moment its answer is sent. The proxy saw a
+    // success, so when that client returns it looks new. Rare, and unavoidable.
+    assert!((1500..=1515).contains(&c.arrivals), "{c:?}");
+    assert!(s.proxy.drain_replica(second));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_finishes_what_was_started() {
+    let s = setup(Policy::default()).await;
+    let address = s.address.clone();
+    let last = tokio::spawn(async move { raw(&address, &get("/wait/600", "")).await });
+    sleep(Duration::from_millis(200)).await;
+    s.stop.send(true).unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        TcpStream::connect(&s.address).await.is_err(),
+        "no new connections"
+    );
+    assert!(last.await.unwrap().starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_the_stop_signal_is_not_a_signal_to_stop() {
+    let s = setup(Policy::default()).await;
+    drop(s.stop);
+    sleep(Duration::from_millis(200)).await;
+    let answer = raw(&s.address, &get("/", "")).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_planner_never_stops_the_traffic() {
+    break_the_planner(Fault::Freeze, Reason::PlannerStopped).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashing_planner_never_stops_the_traffic() {
+    break_the_planner(Fault::Crash, Reason::PlannerCrashed).await;
+}
+
+async fn break_the_planner(fault: Fault, reason: Reason) {
+    let s = setup(Policy::default()).await;
+    let settings = Settings {
+        horizon: 3 * SECOND,
+        worlds: 1,
+        threads: 1,
+        max_extra: 0,
+        ..Settings::default()
+    };
+    let steering = Steering::start(&s.proxy, settings, &world(), 1);
+    sleep(Duration::from_millis(1300)).await;
+    assert_eq!(steering.mode(), (Mode::Steering, None));
+    assert_eq!(s.proxy.policy(), Policy::default());
+    steering.set_fault(fault);
+    sleep(Duration::from_millis(3000)).await;
+    assert_eq!(steering.mode(), (Mode::Fallback, Some(reason)));
+    assert_eq!(s.proxy.policy(), Controller::fixed_limits(&world()));
+    assert!(
+        raw(&s.address, &get("/", ""))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    steering.set_fault(Fault::None);
+    let back = timeout(Duration::from_secs(20), async {
+        while steering.mode().0 != Mode::Steering {
+            sleep(Duration::from_millis(100)).await;
+        }
+    });
+    back.await.expect("steers again once it works");
+    assert_eq!(steering.mode().1, None);
+}

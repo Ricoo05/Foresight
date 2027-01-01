@@ -1,0 +1,16 @@
+[package]
+name = "foresight-trials"
+description = "Runs the engine against simulated outages and compares it with simpler protection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+foresight-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

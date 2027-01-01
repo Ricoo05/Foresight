@@ -1,0 +1,11 @@
+*.log
+.DS_Store
+/target
+/web/dist
+/web/playwright-report
+/web/test-results
+node_modules
+node_modules/
+playwright-report/
+target/
+test-results/

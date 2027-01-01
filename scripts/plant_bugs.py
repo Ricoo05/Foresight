@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Plant one small bug at a time in the engine and check that a test fails.
+
+A test suite that passes proves little unless it would also have failed.
+Works on a copy, so the real source is never touched.
+"""
+import os, pathlib, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BUGS = [
+    ("sim.rs", "next == finish {", "next == finish && next != timer {", "late answers at the deadline are dropped"),
+    ("sim.rs", "self.queue.pop_front() else", "self.queue.pop_back() else", "queue serves the newest first"),
+    ("sim.rs", "let has_tries = number < self", "let has_tries = number <= self", "one retry too many"),
+    ("sim.rs", "self.queued() >= room", "self.queued() > room", "queue holds one too many"),
+    ("sim.rs", "if !a.at_backend && !a.timer_pending {", "if !a.at_backend {", "a record is reused while its timer runs"),
+    ("sim.rs", "self.totals.wasted += 1;", "self.totals.answered += 1;", "wasted work counted as answered"),
+    ("sim.rs", "(mean / 2, mean.saturating_add(mean / 2).max(1))", "(mean, mean.saturating_add(mean).max(1))", "backoff too long"),
+    ("sim.rs", "self.extra_ready += 1;\n                self.fill_slots();", "self.extra_ready += 1;", "a new replica ignores the queue"),
+    ("sim.rs", "as f64 * old / rate", "as f64 * rate / old", "rate change scales the wrong way"),
+    ("sim.rs", "while to >= self.bucket_end", "while to > self.bucket_end", "slices close late"),
+    ("sim.rs", "sim.queue.push_back(index);\n            }", "sim.queue.push_front(index);\n            }", "resumed queue is reversed"),
+    ("sim.rs", "saturating_sub(seen.age)", "saturating_sub(0)", "resumed clients forget how long they waited"),
+    ("gate.rs", "inflight >= limit", "inflight > limit", "limit off by one"),
+    ("gate.rs", "self.tokens -= 100;", "self.tokens -= 99;", "retry budget leaks"),
+    ("gate.rs", "if policy.retry_percent == Some(0) {", "if false {", "zero budget keeps its burst"),
+    ("estimate.rs", ".min(now.saturating_sub(started))", ".min(now - started)", "a clock stepping back crashes the estimator"),
+    ("estimate.rs", "wait >> attempt.min(10)", "wait", "growing backoff is mistaken for the first one"),
+    ("estimate.rs", "h.0 + 60 * SECOND", "h.0 + 6000 * SECOND", "old retry counts are never forgotten"),
+    ("estimate.rs", "Spread::LogNormal(cv),\n                replicas", "Spread::Fixed,\n                replicas", "spread of service times is ignored"),
+    ("plan.rs", "world.slots_per_replica = fewer as u32;", "", "the small copy keeps full capacity"),
+    ("plan.rs", "* correction) as Micros", "/ correction) as Micros", "rounding in the small copy is made worse"),
+    ("plan.rs", "outcomes.sort_by_key(|o| o.0);", "", "results land on the wrong option"),
+    ("plan.rs", "works(tail, 0.85)", "works(tail, 0.0)", "every future counts as healthy"),
+    ("control.rs", "extra_replicas: self.active.extra_replicas,", "", "standing down removes replicas"),
+    ("control.rs", "as f64 * rate;", "as f64;", "late checks are not scaled"),
+    ("control.rs", "if elapsed > 2 * CHECK_AFTER {", "if false {", "very late checks still count"),
+    ("control.rs", ">= BAD_TO_STOP", ">= 99", "never falls back"),
+    ("control.rs", ".all(|bad| !bad)", ".all(|bad| *bad)", "never resumes"),
+    ("estimate.rs", "/ (waits.len() - i) as f64", "/ 20.0", "early leavers count as impatience"),
+    ("draw.rs", "u64::from(attempt) << 48", "0", "retries repeat the first attempt's luck"),
+]
+
+def check(job):
+    """Try a share of the bugs in one private copy of the project."""
+    number, bugs = job
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = pathlib.Path(tmp) / "src"
+        shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns("target", ".git", "node_modules", "dist"))
+        for file, old, new, what in bugs:
+            path = copy / "crates/engine/src" / file
+            source = path.read_text()
+            if source.count(old) != 1:
+                results.append((what, f"STALE   (pattern found {source.count(old)} times)"))
+                continue
+            path.write_text(source.replace(old, new))
+            run = subprocess.run(["cargo", "test", "-q", "-p", "foresight-engine"], cwd=copy,
+                                 capture_output=True, text=True, env={**os.environ, "CASES": "2000"})
+            path.write_text(source)
+            broken = "could not compile" in run.stderr
+            results.append((what, "BROKEN " if broken else "caught " if run.returncode else "MISSED "))
+    return results
+
+def main():
+    only = sys.argv[1:]
+    bugs = [b for b in BUGS if not only or any(o in b[3] for o in only)]
+    lanes = min(4, len(bugs))
+    with ThreadPoolExecutor(lanes) as pool:
+        results = [r for part in pool.map(check, [(i, bugs[i::lanes]) for i in range(lanes)]) for r in part]
+    for what, result in sorted(results, key=lambda r: r[1]):
+        print(result, what)
+    missed = [r for r in results if not r[1].startswith("caught")]
+    print(f"{len(results) - len(missed)} of {len(results)} caught")
+    sys.exit(bool(missed))
+
+main()
