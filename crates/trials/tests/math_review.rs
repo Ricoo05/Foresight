@@ -117,3 +117,30 @@ fn long_silence_does_not_replace_learned_capacity_with_guess() {
     );
     assert_eq!(before.capacity(1), after.capacity(1));
 }
+
+#[test]
+fn large_per_replica_queues_do_not_wrap_to_zero() {
+    let world = World {
+        replicas: 2,
+        slots_per_replica: 1,
+        queue_per_replica: 1 << 31,
+        arrival_rate: 50.,
+        service_mean: SECOND,
+        spread: Spread::Fixed,
+        max_retries: 0,
+        ..normal()
+    };
+    let mut bad = 0;
+    for seed in 77101..77106 {
+        let mut sim = Sim::new(world, Policy::default(), seed);
+        sim.advance(SECOND);
+        println!(
+            "queue seed={seed} arrivals={} queued={} refused={}",
+            sim.totals().arrivals,
+            sim.queued(),
+            sim.totals().refused_by_backend
+        );
+        bad += usize::from(sim.totals().refused_by_backend != 0);
+    }
+    assert_eq!(bad, 0);
+}

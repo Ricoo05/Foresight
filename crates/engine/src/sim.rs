@@ -584,7 +584,9 @@ impl Sim {
         }
         self.totals.admitted += 1;
         let has_slot = self.serving.len() < self.slots();
-        let room = self.live_replicas() * self.world.queue_per_replica;
+        let room = self
+            .live_replicas()
+            .saturating_mul(self.world.queue_per_replica);
         if !has_slot && self.queued() >= room {
             self.totals.refused_by_backend += 1;
             self.bucket.refused += 1;
