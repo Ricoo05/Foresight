@@ -55,14 +55,17 @@ pub struct Future {
 
 /// The actions worth trying from here. The first is always to do nothing.
 pub fn candidates(world: &World, extra_now: u8, active: Policy, max_extra: u8) -> Vec<Policy> {
-    let capacity = world.capacity(world.replicas + u32::from(extra_now));
+    let capacity = world.capacity(world.replicas.saturating_add(u32::from(extra_now)));
     let patience = world.client_timeout as f64 / SECOND as f64;
     // By Little's law this many requests inside means this share of a client's
     // patience is spent waiting. Steps of 25% stop the limit from twitching.
     let limit = |share: f64| {
         let steps =
             libm::round(libm::log(f64::max(capacity * patience * share, 1.0)) / libm::log(1.25));
-        let floor = (world.replicas * world.slots_per_replica).max(1);
+        let floor = world
+            .replicas
+            .saturating_mul(world.slots_per_replica)
+            .max(1);
         Some((libm::pow(1.25, steps) as u32).max(floor))
     };
     let (loose, tight) = (limit(0.6), limit(0.3));

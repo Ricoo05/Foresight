@@ -144,3 +144,24 @@ fn large_per_replica_queues_do_not_wrap_to_zero() {
     }
     assert_eq!(bad, 0);
 }
+
+#[test]
+fn slot_products_do_not_wrap_to_zero() {
+    let w = World {
+        replicas: 2,
+        slots_per_replica: 1 << 31,
+        service_mean: SECOND,
+        ..normal()
+    };
+    let sim = Sim::new(w, Policy::default(), 1);
+    assert_eq!(w.capacity(2), 4294967296.0);
+    assert_eq!(
+        sim.slots(),
+        usize::try_from(1_u64 << 32).unwrap_or(usize::MAX)
+    );
+    assert!(
+        plan::candidates(&w, 0, Policy::default(), 0)
+            .iter()
+            .all(|p| p.inflight_limit.is_none_or(|l| l == u32::MAX))
+    );
+}

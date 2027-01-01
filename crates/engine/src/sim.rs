@@ -57,7 +57,8 @@ pub struct World {
 impl World {
     /// Requests per second the backend can finish at this size.
     pub fn capacity(&self, replicas: u32) -> f64 {
-        f64::from(replicas * self.slots_per_replica) * SECOND as f64 / self.service_mean as f64
+        f64::from(replicas) * f64::from(self.slots_per_replica) * SECOND as f64
+            / self.service_mean as f64
     }
 
     fn service_time(&self, seed: u64, id: u64, attempt: u8) -> Micros {
@@ -346,11 +347,13 @@ impl Sim {
     }
 
     pub fn slots(&self) -> usize {
-        (self.live_replicas() * self.world.slots_per_replica) as usize
+        (self.live_replicas() as usize).saturating_mul(self.world.slots_per_replica as usize)
     }
 
     pub fn live_replicas(&self) -> u32 {
-        self.world.replicas + u32::from(self.extra_ready)
+        self.world
+            .replicas
+            .saturating_add(u32::from(self.extra_ready))
     }
 
     /// Requests whose client is still waiting or about to try again.

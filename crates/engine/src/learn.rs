@@ -128,7 +128,7 @@ impl Learner {
 
     /// Whether a request that goes in now is likely to be worked on at once.
     pub fn has_room(&self) -> bool {
-        f64::from(self.inside) < 0.7 * f64::from(LADDER[self.step] * self.replicas)
+        f64::from(self.inside) < 0.7 * f64::from(LADDER[self.step]) * f64::from(self.replicas)
     }
 
     fn advance(&mut self, now: Micros) {

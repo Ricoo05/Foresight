@@ -218,12 +218,12 @@ pub fn run(
         if protection == Protection::Adaptive {
             let policy = sim.policy();
             let limit = policy.inflight_limit.expect("always limited");
-            let slots = base.replicas * base.slots_per_replica;
+            let slots = base.replicas.saturating_mul(base.slots_per_replica);
             let timed_out = sim.totals().timeouts > before.timeouts;
             let limit = if timed_out {
-                (limit * 7 / 10).max(slots)
-            } else if sim.inflight() * 10 >= limit * 8 {
-                limit + (limit / 10).max(1)
+                ((u64::from(limit) * 7 / 10) as u32).max(slots)
+            } else if u64::from(sim.inflight()) * 10 >= u64::from(limit) * 8 {
+                limit.saturating_add((limit / 10).max(1))
             } else {
                 limit
             };
