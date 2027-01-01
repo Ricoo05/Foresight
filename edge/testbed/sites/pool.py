@@ -1,6 +1,7 @@
 """A small HTTP/1.1 site with a fixed worker pool and FIFO queue."""
 import concurrent.futures
 import http.server
+import socketserver
 import sys
 import ssl
 import threading
@@ -92,6 +93,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 512
     allow_reuse_address = True
+
+    def server_bind(self):
+        # HTTPServer normally does a reverse lookup here. We already know the
+        # numeric loopback address and must be able to start without DNS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 server = Server(("127.0.0.1", int(sys.argv[1])), Handler)
