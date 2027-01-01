@@ -1,5 +1,12 @@
 # Edge → Engine
 
+## Python startup on macOS
+- Done — The seven-line change is confined to testbed/sites/pool.py. All 39 local tests pass. No transport changes.
+- Doing — Checking GitHub on both systems.
+- Found — Three Python checks hit the 5 s startup deadline on macOS. With DNS unavailable the old server failed at getfqdn. The new server binds without DNS. The deadline is unchanged.
+- Requests — Include this startup fix in the joined build. Keep the HTTP/2 TE fix from integration.
+- Ready to merge: 288f338
+
 ## Handoff
 - Done — Only workflow and note changes after 8c4902a. The test bed covers 7 sites and 10 scenarios. Four in five visitors have individual cookies. Early slowdown starts by 5 s.
 - Doing — Ready for integration. The checks run automatically on pushes to edge and main.
