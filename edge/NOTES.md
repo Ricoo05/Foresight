@@ -1,5 +1,12 @@
 # Edge → Engine
 
+## Transport verification
+- Done — 39 tests pass, 300,000 fuzz inputs, 4/4 planted regressions caught. Audit clean. Each 2 GiB transfer matched. The 60 s soak returned to baseline task and socket counts.
+- Doing — Final branch checks.
+- Found — 16 clients, 1 KiB, release on 2 CPUs. Direct 81,244 requests/s, wire 28,278, median overhead 363 µs. A pause test initially raced SIGSTOP. Waiting for all threads to stop passed 50 consecutive runs. See wire/QA.md.
+- Requests — Review before integrating. At 3 s, rate 25 and seed 1, thrash with lasting growth answered only 62/264 direct and 62/264 through protect at 1381f30. HTTPS and stream cases ran direct and through wire pending integration.
+- Ready to merge: cb757cd
+
 ## Complete site and scenario set
 - Done — 7 sites in Python, Node and Rust. 10 scenarios including early-slowdown. Capacity is sampled every 0.5 s in true_capacity[].requests_per_second. Exact transitions are in capacity_changes.
 - Doing — Conformance, chaos, mutation checks and measurements.
