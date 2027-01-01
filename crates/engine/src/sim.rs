@@ -294,10 +294,20 @@ impl Sim {
                 let u = uniform(seed, Purpose::Residual, id, seen.attempt);
                 // Age includes any queue time, so the exact start is unknown.
                 // Service can never have started before the request arrived.
-                let elapsed = ((sample as f64 * u) as Micros)
-                    .min(seen.age)
-                    .min(sample - 1);
-                let (full, left) = (sample, sample - elapsed);
+                let (full, left) = match world.spread {
+                    Spread::Exponential => {
+                        // Memorylessness gives a fresh remaining duration.
+                        let elapsed =
+                            (exponential(u, world.service_mean as f64) as Micros).min(seen.age);
+                        (sample.saturating_add(elapsed), sample)
+                    }
+                    _ => {
+                        let elapsed = ((sample as f64 * u) as Micros)
+                            .min(seen.age)
+                            .min(sample - 1);
+                        (sample, sample - elapsed)
+                    }
+                };
                 sim.attempts[index as usize].service = full;
                 sim.serving.push(Reverse((left, index)));
             } else {

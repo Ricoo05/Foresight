@@ -85,6 +85,26 @@ fn pending(age: u64) -> Observed {
 }
 
 #[test]
+fn exponential_residual_is_memoryless() {
+    let world = World {
+        arrival_rate: 0.,
+        service_mean: 100 * MILLI,
+        spread: Spread::Exponential,
+        client_timeout: 10 * SECOND,
+        max_retries: 0,
+        ..normal()
+    };
+    let mut answered = 0;
+    for seed in 77101..87101 {
+        let mut s = Sim::resume(world, Policy::default(), &pending(SECOND), seed);
+        s.advance(100 * MILLI);
+        answered += s.totals().answered;
+    }
+    println!("exponential completions in one mean={answered}/10000 vs expected 6321");
+    assert!(answered.abs_diff(6321) < 200);
+}
+
+#[test]
 fn resumed_requests_keep_their_age_and_work() {
     let world = World {
         arrival_rate: 0.,
