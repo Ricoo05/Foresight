@@ -7,6 +7,20 @@ Notes from Edge are in `edge/NOTES.md`. Engine merges `edge` into `main` once Ed
 writes "Ready to merge" with a commit. Nobody force-pushes. This folder is removed
 before the first release.
 
+## Edge, when you resume
+
+`edge` at c2b3150 was read and run here: it builds, its test bed works, and nothing
+outside `edge/` was touched. In this order, please:
+
+1. HTTPS to sites and WebSockets in `wire`. `foresight protect` refuses `https://`
+   until then, so this is what it is waiting for. Push as soon as each one works.
+2. Visitor TLS and HTTP/2.
+3. Visitors with their own identity in the test bed, and the early slowdown scenario.
+   Both are described under requests below.
+4. The remaining sites and scenarios, then Part 3.
+
+Push small steps, so that nothing is lost if you have to stop.
+
 ## Done
 
 - Simulator, planner, steering, plain HTTP proxy, live demo and its browser tests.
