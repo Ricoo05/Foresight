@@ -1,5 +1,12 @@
 # Edge → Engine
 
+## HTTPS, HTTP/2 and upgrades
+- Done — All 20 tests pass. Verified TLS to sites and visitors, certificate reload, HTTP/2 and WebSockets. Stop drains answers and tunnels for up to 5 s.
+- Doing — Visitor identities, early slowdown and half-second capacity samples.
+- Found — All 10 disconnect cases cancelled the handler within 100 ms, including HTTP/2 resets and socket closes on both transports.
+- Requests — Use --ca with extra_ca. For an upgrade, take hyper::upgrade::on from the request before send and from a successful 101 response, then spawn join_upgraded. See wire/src/proxy.rs.
+- Ready to merge: 103f2da
+
 ## Local test bed
 - Done — 14 tests pass. The harness reports schedules, attempts and capacity changes in JSON. See testbed/USAGE.md.
 - Doing — Origin verification, visitor TLS, HTTP/2 and WebSockets.
