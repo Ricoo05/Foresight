@@ -71,8 +71,10 @@ Three choices matter:
 Answers that are still being sent after half a second, and event streams, stop counting
 as work, because their pace is the visitor's.
 
-Limits apply once 50 requests have been answered over at least ten seconds. The fixed
-limits that take over when predictions fail come from the median of the last ten minutes.
+Limits apply once 50 requests have finished over at least ten seconds. For
+learned services the fallback uses the median of up to 120 capacity estimates
+taken at least five seconds apart. A period with no recent completions adds
+no new estimate, so time spent idle cannot replace measurements with guesses.
 
 ## Choices worth knowing
 

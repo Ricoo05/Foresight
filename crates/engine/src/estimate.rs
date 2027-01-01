@@ -105,8 +105,8 @@ impl Estimator {
         self.learner.as_ref().is_none_or(Learner::ready)
     }
 
-    /// The world on an ordinary day: the middle one of those seen in the last ten
-    /// minutes. Returns nothing if the service was described from the start.
+    /// Median recent measured capacity. With five-second sampling, 120
+    /// observations cover ten busy minutes. Idle time contributes no guesses.
     pub fn ordinary(&self) -> Option<World> {
         let mut seen: Vec<&World> = self.usual.iter().map(|u| &u.1).collect();
         seen.sort_by(|a, b| a.capacity(1).total_cmp(&b.capacity(1)));
@@ -210,11 +210,19 @@ impl Estimator {
         let (arrival_rate, arrival_error) = self.arrival_rate(now);
         let (mut service_mean, cv, mut service_error) = self.service_time(now);
         let mut slots_per_replica = self.prior.slots_per_replica;
+        let mut measured = false;
         if let Some(l) = &mut self.learner {
             l.set_replicas(now, replicas);
             if let Some(a) = l.ability(now) {
                 (slots_per_replica, service_mean, service_error) =
                     (a.slots, a.service_mean, a.error);
+                measured = true;
+            } else if let Some(last) = self.ordinary() {
+                // No recent completions. Keep the last measured baseline
+                // without feeding a made-up observation back into it.
+                slots_per_replica = last.slots_per_replica;
+                service_mean = last.service_mean;
+                service_error = 0.5;
             }
         }
         let retried: Vec<Micros> = self.outcomes.iter().filter_map(|o| o.1).collect();
@@ -243,7 +251,7 @@ impl Estimator {
             service_error,
         };
         let due = self.usual.back().is_none_or(|u| u.0 + 5 * SECOND <= now);
-        if due && self.learner.as_ref().is_some_and(Learner::ready) {
+        if measured && due && self.learner.as_ref().is_some_and(Learner::ready) {
             push_limited(&mut self.usual, (now, estimate.world), 120);
         }
         estimate

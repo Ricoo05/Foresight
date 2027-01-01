@@ -72,3 +72,27 @@ fn changed_fallback_does_not_score_an_obsolete_forecast() {
     println!("new fixed {:?} check {:?}", d.policy, d.check);
     assert!(d.check.is_none());
 }
+
+#[test]
+fn long_silence_does_not_replace_learned_capacity_with_guess() {
+    let mut e = Estimator::learning(1);
+    for i in 0..200 {
+        let t = i * 100 * MILLI;
+        e.entered(t);
+        e.left(t + 10 * MILLI, true);
+        if i % 5 == 4 {
+            e.estimate(t + 100 * MILLI, 1);
+        }
+    }
+    let before = e.ordinary().unwrap();
+    for t in (25..=700).step_by(5) {
+        e.estimate(t * SECOND, 1);
+    }
+    let after = e.ordinary().unwrap();
+    println!(
+        "ordinary before idle {} after idle {}",
+        before.capacity(1),
+        after.capacity(1)
+    );
+    assert_eq!(before.capacity(1), after.capacity(1));
+}
