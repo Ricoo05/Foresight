@@ -82,14 +82,18 @@ pub fn scenarios() -> Vec<Scenario> {
 pub enum Protection {
     None,
     Fixed,
+    /// A retry budget and a limit that shrinks on timeouts and grows when full,
+    /// the self-adjusting kind found in common libraries.
+    Adaptive,
     Foresight,
     /// Foresight without the ability to add replicas.
     ForesightNoScaling,
 }
 
-pub const PROTECTIONS: [Protection; 4] = [
+pub const PROTECTIONS: [Protection; 5] = [
     Protection::None,
     Protection::Fixed,
+    Protection::Adaptive,
     Protection::Foresight,
     Protection::ForesightNoScaling,
 ];
@@ -125,7 +129,7 @@ pub fn run(
     const TICK: Micros = SECOND / 2;
     let base = scenario.base;
     let fixed = Controller::fixed_limits(&base);
-    let start = if protection == Protection::Fixed {
+    let start = if matches!(protection, Protection::Fixed | Protection::Adaptive) {
         fixed
     } else {
         Policy::default()
@@ -170,6 +174,23 @@ pub fn run(
             changes += u32::from(d.changed);
             fallback += f64::from(u8::from(d.mode == Mode::Fallback)) / 2.0;
             decision = Some(d);
+        }
+        if protection == Protection::Adaptive {
+            let policy = sim.policy();
+            let limit = policy.inflight_limit.expect("always limited");
+            let slots = base.replicas * base.slots_per_replica;
+            let timed_out = sim.totals().timeouts > before.timeouts;
+            let limit = if timed_out {
+                (limit * 7 / 10).max(slots)
+            } else if sim.inflight() * 10 >= limit * 8 {
+                limit + (limit / 10).max(1)
+            } else {
+                limit
+            };
+            sim.set_policy(Policy {
+                inflight_limit: Some(limit),
+                ..policy
+            });
         }
         extra += f64::from(sim.policy().extra_replicas) / 2.0;
         if let Some(trace) = trace.as_deref_mut() {

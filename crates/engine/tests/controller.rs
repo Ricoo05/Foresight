@@ -262,7 +262,7 @@ fn wrong_predictions_hand_over_to_fixed_limits_and_right_ones_win_back() {
     let mut sim = Sim::new(demo(), Policy::default(), 3);
     sim.watch();
     let mut answered = 0;
-    let calm = drive(&mut c, &mut sim, &mut answered, 30, 1.0);
+    let calm = drive(&mut c, &mut sim, &mut answered, 40, 1.0);
     assert!(calm.iter().all(|d| d.mode == Mode::Steering && !d.changed));
     let wrong = drive(&mut c, &mut sim, &mut answered, 12, 0.3);
     let fell = wrong
@@ -314,7 +314,9 @@ fn a_late_check_is_scaled_and_a_very_late_one_is_ignored() {
         let mut c = Controller::new(settings(4), Policy::default(), 1);
         let mut sim = Sim::new(demo(), Policy::default(), 8);
         sim.watch();
-        sim.advance(5 * SECOND);
+        // One step to start the clock, and one after the learning period.
+        c.step(0, &exact(demo()), &sim.observe(), 0);
+        sim.advance(12 * SECOND);
         c.step(
             sim.now(),
             &exact(demo()),
@@ -349,4 +351,40 @@ fn estimator_forgets_clients_that_changed_their_ways() {
         e.estimate(200 * SECOND, 3).world.max_retries,
         demo().max_retries
     );
+}
+
+#[test]
+fn a_cold_start_is_not_mistaken_for_bad_predictions() {
+    let mut c = Controller::new(settings(4), Controller::fixed_limits(&demo()), 1);
+    let mut sim = Sim::new(
+        World {
+            arrival_rate: 20.0,
+            ..demo()
+        },
+        Policy::default(),
+        8,
+    );
+    sim.watch();
+    let mut e = Estimator::new(demo());
+    for step in 1..=40 {
+        sim.advance(step * SECOND / 2);
+        sim.set_arrival_rate((20.0 * step as f64).min(190.0));
+        for (at, event) in sim.take_events() {
+            if event == Event::Arrival {
+                e.arrival(at);
+            }
+        }
+        let d = c.step(
+            sim.now(),
+            &e.estimate(sim.now(), 3),
+            &sim.observe(),
+            sim.totals().answered,
+        );
+        assert_eq!(
+            (d.mode, d.changed),
+            (Mode::Steering, false),
+            "step {step}: {:?}",
+            d.check
+        );
+    }
 }

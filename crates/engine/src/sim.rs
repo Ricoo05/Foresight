@@ -73,7 +73,7 @@ impl World {
     }
 
     /// Shortest and longest wait before a given retry. Jitter is uniform between.
-    fn backoff_range(&self, failed_attempt: u8) -> (Micros, Micros) {
+    pub fn backoff_range(&self, failed_attempt: u8) -> (Micros, Micros) {
         let mean = self.backoff.saturating_mul(1 << failed_attempt.min(10));
         (mean / 2, mean.saturating_add(mean / 2).max(1))
     }

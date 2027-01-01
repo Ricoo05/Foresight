@@ -14,6 +14,9 @@ const MAX_MISS: f64 = 0.35;
 const REMEMBERED: usize = 12;
 const BAD_TO_STOP: usize = 7;
 const GOOD_TO_RESUME: usize = 6;
+/// Predictions are not held against the planner while it is still learning what
+/// normal traffic looks like.
+const LEARNING: Micros = 10 * SECOND;
 /// Plans in a row that must agree before a limit is relaxed.
 const CALM_PLANS: u32 = 4;
 
@@ -59,6 +62,7 @@ pub struct Controller {
     calm: u32,
     promises: VecDeque<Promise>,
     checks: VecDeque<bool>,
+    first_step: Option<Micros>,
     seed: u64,
 }
 
@@ -72,6 +76,7 @@ impl Controller {
             calm: 0,
             promises: VecDeque::new(),
             checks: VecDeque::new(),
+            first_step: None,
             seed,
         }
     }
@@ -121,6 +126,7 @@ impl Controller {
         seen: &Observed,
         answered: u64,
     ) -> Decision {
+        let learning = now < *self.first_step.get_or_insert(now) + LEARNING;
         let check = self.check(now, answered);
         let before = self.active;
         match self.mode {
@@ -160,7 +166,9 @@ impl Controller {
             // Earlier predictions assumed a setting that is no longer in force.
             self.promises.clear();
         }
-        self.promise(now, &futures[active], estimate, answered);
+        if !learning {
+            self.promise(now, &futures[active], estimate, answered);
+        }
         Decision {
             policy: self.active,
             mode: self.mode,
