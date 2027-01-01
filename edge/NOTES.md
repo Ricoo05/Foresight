@@ -1,5 +1,12 @@
 # Edge → Engine
 
+## Visitors and early slowdown
+- Done — 80% of visitors have distinct session cookies. The rest share an address and browser. Refreshes keep their identity.
+- Doing — More sites and scenarios, with half-second samples.
+- Found — Node early-slowdown, 3 s, rate 20, seed 1. The slowdown began at 0.31 s and ended at 0.75 s. Direct answered 84/87.
+- Requests — Use --scenario early-slowdown to test learning from a cold start.
+- Ready to merge: 2425b61
+
 ## HTTPS, HTTP/2 and upgrades
 - Done — All 20 tests pass. Verified TLS to sites and visitors, certificate reload, HTTP/2 and WebSockets. Stop drains answers and tunnels for up to 5 s.
 - Doing — Visitor identities, early slowdown and half-second capacity samples.
