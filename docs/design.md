@@ -80,11 +80,11 @@ limits that take over when predictions fail come from the median of the last ten
 working on a request after its visitor has left. Foresight then waits for the answer,
 because only that shows when the work is done. Other services drop the work if they are
 told, and must be told, or they fill up with requests nobody waits for. Foresight finds
-out which kind it faces. When enough abandoned requests are ahead of others in the queue,
-it cancels them. If the others finish as if the queue had become shorter, twice in a
-row, the service notices, and from then on every departure is passed on. At most 5,000 a
-minute are passed on to each copy of a site, so that the computer does not run out of
-ports.
+out which kind it faces. When enough abandoned requests are ahead of others in the
+queue, it cancels them. If the others finish as if the queue had become shorter, twice
+in a row, the service notices. From then on every departure is passed on, and the
+simulated futures drop abandoned work as well. At most 5,000 a minute are passed on to
+each copy of a site, so that the computer does not run out of ports.
 
 **Patience is estimated as in medical survival studies.** Clients also leave for
 their own reasons, such as a closed tab. Everyone who waited longer and was

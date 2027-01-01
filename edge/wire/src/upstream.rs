@@ -26,13 +26,19 @@ struct Pools {
     header_timeout: Duration,
 }
 
+/// Servers close connections that have been idle for a while: Gunicorn after two seconds,
+/// Apache and Node after five. A request sent at that very moment is lost, so idle
+/// connections are dropped here first.
+const IDLE: Duration = Duration::from_millis(1500);
+
 fn pool(connector: Connector) -> Client<Connector, Body> {
     Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(IDLE)
         .pool_max_idle_per_host(32)
         .http1_max_buf_size(64 * 1024)
-        .retry_canceled_requests(false)
+        // Only those of which nothing was sent, so that none can arrive twice.
+        .retry_canceled_requests(true)
         .build(connector)
 }
 
@@ -46,7 +52,8 @@ fn destination(site: &Site, path: PathAndQuery) -> Result<Uri, SendError> {
 }
 
 impl Upstream {
-    /// Create a reusable client. An exchange is never retried.
+    /// Create a reusable client. A request is sent again only if its connection closed
+    /// before any of it was written.
     /// Invalid CA configuration fails closed and is reported by send.
     pub fn new(options: UpstreamOptions) -> Self {
         let pools = Connector::pair(&options)

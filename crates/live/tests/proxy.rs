@@ -8,7 +8,7 @@ use foresight_wire::{Door, Site, Visit};
 use http_body_util::{BodyExt, Empty};
 use hyper::Response;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -206,12 +206,13 @@ async fn a_client_that_leaves_still_counts_for_as_long_as_the_work_usually_takes
 
 /// A website with a few places and a queue. It either drops a request whose visitor
 /// has left, or carries on.
-async fn queueing_site(places: usize, drops: bool) -> String {
+async fn queueing_site(places: usize, drops: &Arc<AtomicBool>) -> String {
+    let drops = drops.clone();
     let door = Door::open("127.0.0.1:0", None).await.unwrap();
     let address = door.local_addr().to_string();
     let places = Arc::new(Semaphore::new(places));
     let handle = move |_: Visit| {
-        let places = places.clone();
+        let (places, drops) = (places.clone(), drops.load(Relaxed));
         async move {
             let work = async move {
                 let _place = places.acquire().await.unwrap();
@@ -229,12 +230,12 @@ async fn queueing_site(places: usize, drops: bool) -> String {
     address
 }
 
-/// Six seconds of twice what the site can do, from visitors who wait for
+/// So many seconds of twice what the site can do, from visitors who wait for
 /// between 200 ms and a second.
 /// Returns how many were answered.
-async fn crowd(address: &str, places: usize) -> usize {
+async fn crowd(address: &str, places: usize, seconds: usize) -> usize {
     let mut visitors = tokio::task::JoinSet::new();
-    for i in 0..places * 300 {
+    for i in 0..places * 50 * seconds {
         let address = address.to_string();
         visitors.spawn(async move {
             let patience = 200.0 + 800.0 * uniform(5, Purpose::Residual, i as u64, 0);
@@ -258,23 +259,29 @@ async fn crowd(address: &str, places: usize) -> usize {
     answers.into_iter().filter(|ok| *ok).count()
 }
 
+/// Do what the planner does twice a second, without its limits.
+fn keep_looking(proxy: &Arc<Proxy>) -> tokio::task::JoinHandle<()> {
+    let proxy = proxy.clone();
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(500)).await;
+            proxy.look();
+        }
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn it_finds_out_whether_a_website_drops_abandoned_requests() {
     let check = async |places: usize, drops: bool| {
-        let alone = queueing_site(places, drops).await;
-        let site = queueing_site(places, drops).await;
+        let kind = Arc::new(AtomicBool::new(drops));
+        let alone = queueing_site(places, &kind).await;
+        let site = queueing_site(places, &kind).await;
         let s = setup(Policy::default()).await;
         s.proxy.remove_replica(0);
         s.proxy.add_replica(origin(&site), false);
         // No limits, so that only the departures matter.
-        let looking = s.proxy.clone();
-        let look = tokio::spawn(async move {
-            loop {
-                sleep(Duration::from_millis(500)).await;
-                looking.look();
-            }
-        });
-        let (alone, through) = tokio::join!(crowd(&alone, places), crowd(&s.address, places));
+        let look = keep_looking(&s.proxy);
+        let (alone, through) = tokio::join!(crowd(&alone, places, 6), crowd(&s.address, places, 6));
         look.abort();
         let case = format!("{places} places, drops {drops}: {alone} alone, {through} through");
         println!("{case}");
@@ -288,6 +295,32 @@ async fn it_finds_out_whether_a_website_drops_abandoned_requests() {
         check(5, false),
         check(5, true)
     );
+}
+
+/// However often the answer was no, it stays within reach of a small site.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_keeps_asking_whether_a_website_drops_abandoned_requests() {
+    let drops = Arc::new(AtomicBool::new(false));
+    let site = queueing_site(2, &drops).await;
+    let s = setup(Policy::default()).await;
+    s.proxy.remove_replica(0);
+    s.proxy.add_replica(origin(&site), false);
+    let look = keep_looking(&s.proxy);
+    crowd(&s.address, 2, 7).await;
+    assert!(!s.proxy.notices_departures());
+    // What came before the change is still worked on to the end.
+    let empty = async {
+        while s.proxy.inflight() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(15), empty)
+        .await
+        .expect("empty");
+    drops.store(true, Relaxed);
+    crowd(&s.address, 2, 15).await;
+    look.abort();
+    assert!(s.proxy.notices_departures());
 }
 
 #[tokio::test(flavor = "multi_thread")]

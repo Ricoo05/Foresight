@@ -72,7 +72,36 @@ fn systems_that_drop_abandoned_work_always_recover() {
     compare(Protection::Unaided, 30, 0.10, true);
 }
 
+/// Put in front of a service that has just started and is still slow, it has never seen
+/// an ordinary day.
+#[test]
+fn systems_met_during_a_cold_start_recover() {
+    for drops in [false, true] {
+        check(Protection::Unaided, 0.10, |seed| {
+            let mut s = random_case(seed);
+            s.base.drops_abandoned = drops;
+            let slow = 2.5 + 2.5 * uniform(seed, Purpose::Ensemble, 14, 0);
+            s.script = vec![
+                (0, Change::Slowness(slow)),
+                (6, Change::Slowness(slow / 2.0)),
+                (12, Change::Slowness(1.0)),
+            ];
+            s
+        });
+    }
+}
+
 fn compare(protection: Protection, quiet: u64, allowance: f64, drops: bool) {
+    check(protection, allowance, |seed| {
+        let mut s = random_case(seed);
+        s.seconds += quiet;
+        s.script.iter_mut().for_each(|c| c.0 += quiet);
+        s.base.drops_abandoned = drops;
+        s
+    });
+}
+
+fn check(protection: Protection, allowance: f64, case: impl Fn(u64) -> Scenario + Sync) {
     let cases: u64 = std::env::var("LOOPS").map_or(60, |v| v.parse().unwrap());
     let next = AtomicU64::new(0);
     let workers =
@@ -87,10 +116,7 @@ fn compare(protection: Protection, quiet: u64, allowance: f64, drops: bool) {
                         if seed >= cases {
                             return mine;
                         }
-                        let mut s = random_case(seed);
-                        s.seconds += quiet;
-                        s.base.drops_abandoned = drops;
-                        s.script.iter_mut().for_each(|c| c.0 += quiet);
+                        let s = case(seed);
                         let share = |x: Score| x.answered as f64 / x.arrivals.max(1) as f64;
                         let ours = run(&s, protection, seed, QUICK, None);
                         let fixed = run(&s, Protection::Fixed, seed, QUICK, None);

@@ -9,7 +9,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
-    time::{Duration, timeout},
+    time::{Duration, sleep, timeout},
 };
 
 fn empty() -> Body {
@@ -198,4 +198,36 @@ async fn websocket_frames_and_first_close_cross_the_tunnel() {
     }).await.unwrap();
     stop.send(true).unwrap();
     proxy.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_the_site_is_about_to_close_is_not_used() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site: Site = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    // Gives up on connections idle for two seconds, and loses whatever comes just then.
+    let origin = tokio::spawn(async move {
+        for number in 0u8.. {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                while let Ok(Ok(_)) = timeout(Duration::from_secs(2), conn.peek(&mut [0])).await {
+                    head(&mut conn).await;
+                    let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n{number}");
+                    conn.write_all(answer.as_bytes()).await.unwrap();
+                }
+                head(&mut conn).await;
+            });
+        }
+    });
+    let client = Upstream::new(UpstreamOptions::default());
+    let mut connections = vec![];
+    for wait in [0, 100, 2100] {
+        sleep(Duration::from_millis(wait)).await;
+        let request = Request::get("/").body(empty()).unwrap();
+        let answer = client.send(&site, request).await.expect("an answer");
+        connections.push(answer.into_body().collect().await.unwrap().to_bytes());
+    }
+    assert_eq!(connections, ["0", "0", "1"]);
+    origin.abort();
 }

@@ -41,6 +41,8 @@ const STREAMING_AFTER: Micros = SECOND / 2;
 /// about 16,000 of them for each service, and running out would look like an outage.
 const MAX_CANCELLED: u32 = 5_000;
 const PORT_RESTS: Micros = 60 * SECOND;
+/// How many requests must be cancelled ahead of others for a trial to tell anything.
+const ENOUGH: usize = 16;
 
 /// Running totals, from the proxy's side of the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,10 +119,14 @@ struct Core {
 /// done, so it is awaited. Which kind this is cannot be asked, so it is tried out.
 #[derive(Default)]
 struct Notices {
-    /// Trials in a row that say yes. Two are believed.
+    /// Trials in a row that say yes.
     yes: u32,
-    /// Trials that did not say yes. Each makes the next one larger.
+    /// Trials that did not say yes. After each one, more must agree, and the next one
+    /// waits longer.
     no: u32,
+    /// No trial starts before this.
+    rests_until: Micros,
+    sure: bool,
     trial: Option<Trial>,
 }
 
@@ -133,19 +139,22 @@ struct Trial {
     gap: Micros,
     /// Requests that had enough cancelled ones ahead of them.
     behind: HashSet<u64>,
-    enough: usize,
+    ahead: usize,
     finished: usize,
     /// When something last finished, or must have.
     last: Micros,
 }
 
 impl Notices {
-    fn sure(&self) -> bool {
-        self.yes >= 2
+    fn says_yes(&mut self) {
+        self.yes += 1;
+        self.sure = self.yes >= 2 + self.no.min(3);
     }
 
-    fn enough(&self) -> usize {
-        16 << self.no.min(16)
+    fn says_no(&mut self, now: Micros) {
+        self.yes = 0;
+        self.no += 1;
+        self.rests_until = now + (SECOND << self.no.min(6));
     }
 }
 
@@ -305,7 +314,7 @@ impl Proxy {
 
     /// Whether the service was found to drop requests whose visitors have left.
     pub fn notices_departures(&self) -> bool {
-        self.core().notices.sure()
+        self.core().notices.sure
     }
 
     pub fn inflight(&self) -> u32 {
@@ -336,7 +345,7 @@ impl Proxy {
             .iter()
             .filter(|r| r.up && r.extra && !r.draining)
             .count() as u8;
-        let drops = core.notices.sure();
+        let drops = core.notices.sure;
         core.estimator.set_drops_abandoned(drops);
         let estimate = core.estimator.estimate(now, usual);
         let inflight = core.active.values().map(|a| Inflight {
@@ -643,7 +652,7 @@ impl Proxy {
         core.counters.hung_up += 1;
         core.estimator.hung_up(now, waited);
         core.client_failed(now, id.as_deref(), key);
-        if core.notices.sure() && core.may_cancel(now, replica, 1) {
+        if core.notices.sure && core.may_cancel(now, replica, 1) {
             core.cancel(key);
             core.take_out(now, key, false);
             core.counters.wasted += 1;
@@ -762,36 +771,42 @@ impl Core {
 
     /// Cancel the abandoned requests at a replica, if that will teach something.
     fn try_cancelling(&mut self, now: Micros, replica: u32) {
-        let enough = self.notices.enough();
         let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) else {
             return;
         };
-        if self.notices.trial.is_some() || r.abandoned.len() < enough || r.finished.len() < 8 {
+        if self.notices.trial.is_some()
+            || now < self.notices.rests_until
+            || r.abandoned.len() < ENOUGH
+            || r.finished.len() < 8
+        {
             return;
         }
         let (mut ahead, mut others, mut behind) = (0, 0, HashSet::new());
         for key in &r.inside {
-            if r.abandoned.contains(key) {
+            // With too many others ahead, an unsteady pace would hide the difference.
+            if !behind.is_empty() || ahead >= ENOUGH.max(others) {
+                if !r.abandoned.contains(key) {
+                    behind.insert(*key);
+                }
+            } else if r.abandoned.contains(key) {
                 ahead += 1;
-            } else if ahead < enough {
-                others += 1;
             } else {
-                behind.insert(*key);
+                others += 1;
             }
         }
         let (gap, count) = (
             now.saturating_sub(r.finished[0]) / r.finished.len() as u64,
             r.abandoned.len(),
         );
-        if behind.len() < enough || !self.may_cancel(now, replica, count) {
+        if behind.len() < ahead || ahead < ENOUGH || !self.may_cancel(now, replica, count) {
             return;
         }
         self.notices.trial = Some(Trial {
             replica,
-            ends: now + gap * (enough + others) as u64,
+            ends: now + gap * (ahead + others) as u64,
             gap,
             behind,
-            enough,
+            ahead,
             finished: 0,
             last: now,
         });
@@ -801,6 +816,22 @@ impl Core {
         r.cancelled = std::mem::take(&mut r.abandoned);
         for key in r.cancelled.clone() {
             self.cancel(key);
+        }
+    }
+
+    /// Pass on the departures that were held back until now.
+    fn drop_abandoned(&mut self, now: Micros) {
+        let held: Vec<(u32, u64)> = self
+            .replicas
+            .iter()
+            .flat_map(|r| r.abandoned.iter().map(|key| (r.id, *key)))
+            .collect();
+        for (replica, key) in held {
+            if self.may_cancel(now, replica, 1) {
+                self.cancel(key);
+                self.take_out(now, key, false);
+                self.counters.wasted += 1;
+            }
         }
     }
 
@@ -819,10 +850,13 @@ impl Core {
             return;
         };
         let (replica, gap, mut last) = (trial.replica, trial.gap, trial.last);
-        if now >= trial.ends && trial.finished * 2 >= trial.enough {
-            self.notices.yes += 1;
+        if trial.finished * 2 >= trial.ahead {
+            self.notices.says_yes();
             self.notices.trial = None;
             self.let_go(now, replica, u64::MAX, false);
+            if self.notices.sure {
+                self.drop_abandoned(now);
+            }
             return;
         }
         // Nothing tells when they finish while no others are ahead of them.
@@ -836,8 +870,11 @@ impl Core {
         let trial = self.notices.trial.as_mut().expect("just seen");
         trial.last = last;
         if now >= trial.ends && over {
-            self.notices.yes = 0;
-            self.notices.no += 1;
+            // Sites that carry on score below 15% almost every time, and sites that drop
+            // work rarely below 50%. In between, the trial says nothing.
+            if trial.finished * 4 < trial.ahead {
+                self.notices.says_no(now);
+            }
             self.notices.trial = None;
         }
     }
