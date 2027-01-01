@@ -37,6 +37,10 @@ const SHARED_FOR: Micros = 600 * SECOND;
 /// An answer still being sent after this long is a download or a stream. Its pace
 /// is the visitor's, so it no longer counts as work for the service.
 const STREAMING_AFTER: Micros = SECOND / 2;
+/// Cancelling closes a connection, and its port stays taken for up to a minute. There are
+/// about 16,000 of them for each service, and running out would look like an outage.
+const MAX_CANCELLED: u32 = 5_000;
+const PORT_RESTS: Micros = 60 * SECOND;
 
 /// Running totals, from the proxy's side of the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +70,8 @@ struct Replica {
     abandoned: BTreeSet<u64>,
     /// Those the service was told to forget. It may still be working on them.
     cancelled: BTreeSet<u64>,
+    /// How many were cancelled lately, and since when that is counted.
+    closed: (Micros, u32),
     /// When the last ones finished.
     finished: VecDeque<Micros>,
 }
@@ -263,6 +269,7 @@ impl Proxy {
             inside: BTreeSet::new(),
             abandoned: BTreeSet::new(),
             cancelled: BTreeSet::new(),
+            closed: (0, 0),
             finished: VecDeque::new(),
         });
         id
@@ -634,7 +641,7 @@ impl Proxy {
         core.counters.hung_up += 1;
         core.estimator.hung_up(now, waited);
         core.client_failed(now, id.as_deref(), key);
-        if core.notices.sure() {
+        if core.notices.sure() && core.may_cancel(now, replica, 1) {
             core.cancel(key);
             core.take_out(now, key, false);
             core.counters.wasted += 1;
@@ -699,6 +706,21 @@ impl Core {
         Some(active)
     }
 
+    fn may_cancel(&mut self, now: Micros, replica: u32, more: usize) -> bool {
+        let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) else {
+            return false;
+        };
+        if r.closed.0 + PORT_RESTS <= now {
+            r.closed = (now, 0);
+        }
+        let total = r.closed.1.saturating_add(more as u32);
+        let may = total <= MAX_CANCELLED;
+        if may {
+            r.closed.1 = total;
+        }
+        may
+    }
+
     /// Tell the service to forget a request.
     fn cancel(&mut self, key: u64) {
         if let Some(work) = self.active.get_mut(&key).and_then(|a| a.work.take()) {
@@ -755,10 +777,13 @@ impl Core {
                 behind.insert(*key);
             }
         }
-        if behind.len() < enough {
+        let (gap, count) = (
+            now.saturating_sub(r.finished[0]) / r.finished.len() as u64,
+            r.abandoned.len(),
+        );
+        if behind.len() < enough || !self.may_cancel(now, replica, count) {
             return;
         }
-        let gap = now.saturating_sub(r.finished[0]) / r.finished.len() as u64;
         self.notices.trial = Some(Trial {
             replica,
             ends: now + gap * (enough + others) as u64,
@@ -768,12 +793,12 @@ impl Core {
             finished: 0,
             last: now,
         });
-        let abandoned = std::mem::take(&mut r.abandoned);
-        for key in &abandoned {
-            self.cancel(*key);
-        }
-        if let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) {
-            r.cancelled = abandoned;
+        let Some(r) = self.replicas.iter_mut().find(|r| r.id == replica) else {
+            return;
+        };
+        r.cancelled = std::mem::take(&mut r.abandoned);
+        for key in r.cancelled.clone() {
+            self.cancel(key);
         }
     }
 

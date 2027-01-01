@@ -205,20 +205,15 @@ async fn a_client_that_leaves_still_counts_for_as_long_as_the_work_usually_takes
 
 /// A website with a few places and a queue. It either drops a request whose visitor
 /// has left, or carries on.
-async fn queueing_site(places: usize, drops: bool) -> (String, Arc<AtomicU32>) {
+async fn queueing_site(places: usize, drops: bool) -> String {
     let door = Door::open("127.0.0.1:0", None).await.unwrap();
     let address = door.local_addr().to_string();
-    let (places, worked) = (
-        Arc::new(Semaphore::new(places)),
-        Arc::new(AtomicU32::new(0)),
-    );
-    let count = worked.clone();
+    let places = Arc::new(Semaphore::new(places));
     let handle = move |_: Visit| {
-        let (places, worked) = (places.clone(), worked.clone());
+        let places = places.clone();
         async move {
             let work = async move {
                 let _place = places.acquire().await.unwrap();
-                worked.fetch_add(1, Relaxed);
                 sleep(Duration::from_millis(40)).await;
             };
             if drops {
@@ -230,45 +225,61 @@ async fn queueing_site(places: usize, drops: bool) -> (String, Arc<AtomicU32>) {
         }
     };
     tokio::spawn(door.serve(handle, watch::channel(false).1));
-    (address, count)
+    address
+}
+
+/// Six seconds of twice what the site can do, from visitors who wait for
+/// between 200 ms and a second.
+/// Returns how many were answered.
+async fn crowd(address: &str, places: usize) -> usize {
+    let mut visitors = tokio::task::JoinSet::new();
+    for i in 0..places * 300 {
+        let address = address.to_string();
+        visitors.spawn(async move {
+            let patience = 200.0 + 800.0 * uniform(5, Purpose::Residual, i as u64, 0);
+            let visit = async {
+                let mut stream = TcpStream::connect(address).await.ok()?;
+                // Thousands of polite closes would use up this computer's ports.
+                stream.set_zero_linger().ok()?;
+                stream.write_all(&get("/", "")).await.ok()?;
+                let mut reply = [0; 12];
+                stream.read_exact(&mut reply).await.ok()?;
+                (&reply == b"HTTP/1.1 200").then_some(())
+            };
+            let patience = Duration::from_millis(patience as u64);
+            matches!(timeout(patience, visit).await, Ok(Some(())))
+        });
+        if i % places == 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let answers = visitors.join_all().await;
+    answers.into_iter().filter(|ok| *ok).count()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn it_finds_out_whether_a_website_drops_abandoned_requests() {
     let check = async |places: usize, drops: bool| {
-        let (site, worked) = queueing_site(places, drops).await;
-        let s = setup_for(world(), Policy::default()).await;
+        let alone = queueing_site(places, drops).await;
+        let site = queueing_site(places, drops).await;
+        let s = setup(Policy::default()).await;
         s.proxy.remove_replica(0);
         s.proxy.add_replica(origin(&site), false);
-        let steering = Steering::start(&s.proxy, Settings::default(), Some(&world()), 1);
-        // Twice what it can do, from visitors who wait for 400 ms.
-        let mut visitors = tokio::task::JoinSet::new();
-        for i in 0..places * 50 * 6 {
-            let address = s.address.clone();
-            visitors.spawn(async move {
-                let visit = raw(
-                    &address,
-                    b"GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
-                );
-                let _ = timeout(Duration::from_millis(400), visit).await;
-            });
-            if i % places == 0 {
-                sleep(Duration::from_millis(20)).await;
+        // No limits, so that only the departures matter.
+        let looking = s.proxy.clone();
+        let look = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                looking.look();
             }
-        }
-        while visitors.join_next().await.is_some() {}
-        assert_eq!(s.proxy.notices_departures(), drops, "{places} places");
-        drop(steering);
-        let c = s.proxy.counters();
-        assert!(c.hung_up > 50, "{c:?}");
-        if drops {
-            settle(&s.proxy).await;
-            // It may not have been kept busy with requests nobody waited for.
-            assert!(
-                c.answered * 10 > u64::from(worked.load(Relaxed)) * 7,
-                "{c:?}"
-            );
-        }
+        });
+        let (alone, through) = tokio::join!(crowd(&alone, places), crowd(&s.address, places));
+        look.abort();
+        let case = format!("{places} places, drops {drops}: {alone} alone, {through} through");
+        println!("{case}");
+        assert_eq!(s.proxy.notices_departures(), drops, "{case}");
+        assert!(s.proxy.counters().hung_up > 50, "{case}");
+        assert!(through as f64 > 0.7 * alone as f64, "{case}");
     };
     tokio::join!(
         check(2, false),

@@ -66,6 +66,9 @@ All are fixed, and each has a test unless noted.
   mean several people.
 - An answer still being sent after half a second counted as work, so a few downloads or
   event streams could have filled a site's limit.
+- Foresight hid departures from every site. One that drops abandoned work filled up with
+  it, and answered 28% of requests in place of 62%. Found by the comparison on seven
+  sites. Foresight now finds out which kind of site it faces.
 - Over HTTP/2 the site was never told that the visitor accepts trailers, which gRPC
   insists on. Found when the transport and the proxy were first tested together.
 - It stopped at once if the part of the program holding its stop signal went away.
