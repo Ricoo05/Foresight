@@ -1,7 +1,8 @@
 mod policy;
 
 use http_body_util::{BodyExt, Empty, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Bytes;
+use hyper::header::HeaderValue;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response};
 use hyper_util::rt::TokioIo;
@@ -23,7 +24,7 @@ const PAGES: [&str; 3] = [
     "<h1>Local shop</h1><p>Served by C</p>",
 ];
 
-async fn fetch(port: u16, path: &str) -> Result<Bytes, u16> {
+async fn fetch(port: u16, path: &str, request_id: Option<&HeaderValue>) -> Result<Bytes, u16> {
     let socket = TcpStream::connect((LOCAL, port))
         .await
         .map_err(|_| 502u16)?;
@@ -32,10 +33,13 @@ async fn fetch(port: u16, path: &str) -> Result<Bytes, u16> {
         .handshake(TokioIo::new(socket))
         .await
         .map_err(|_| 502u16)?;
-    let request = Request::get(path)
+    let mut request = Request::get(path)
         .header("host", "127.0.0.1")
         .body(Empty::<Bytes>::new())
         .map_err(|_| 502u16)?;
+    if let Some(id) = request_id {
+        request.headers_mut().insert("x-request-id", id.clone());
+    }
     // Drive the connection only while this request is alive.
     let response = async move {
         let response = tx.send_request(request).await.map_err(|_| 502u16)?;
@@ -59,6 +63,7 @@ async fn fetch(port: u16, path: &str) -> Result<Bytes, u16> {
 }
 
 struct Front {
+    proxy: u16,
     policy: Mutex<Router>,
     active: [Semaphore; 3],
     gradual: bool,
@@ -67,7 +72,7 @@ struct Front {
 impl Front {
     async fn probe(self: Arc<Self>, site: usize) {
         loop {
-            let probe = fetch(PROXY + site as u16, "/health");
+            let probe = fetch(self.proxy + site as u16, "/health", None);
             let ok = matches!(
                 timeout(Duration::from_millis(180), probe).await,
                 Ok(Ok(data)) if data == "ready"
@@ -80,7 +85,7 @@ impl Front {
         }
     }
 
-    async fn route(&self, origin: usize) -> Result<Bytes, u16> {
+    async fn route(&self, origin: usize, request_id: Option<&HeaderValue>) -> Result<Bytes, u16> {
         let busy = std::array::from_fn(|i| 96 - self.active[i].available_permits());
         let i = self
             .policy
@@ -89,7 +94,7 @@ impl Front {
             .pick(origin, self.gradual, busy, Instant::now())
             .ok_or(503u16)?;
         let _active = self.active[i].try_acquire().map_err(|_| 503u16)?;
-        let data = fetch(PROXY + i as u16, "/").await?;
+        let data = fetch(self.proxy + i as u16, "/", request_id).await?;
         if data != PAGES[i] {
             return Err(502);
         }
@@ -105,7 +110,7 @@ enum Server {
 }
 
 impl Server {
-    async fn handle(&self, req: Request<Incoming>) -> Result<Bytes, u16> {
+    async fn handle<B>(&self, req: Request<B>) -> Result<Bytes, u16> {
         if req.method() != Method::GET {
             return Err(400);
         }
@@ -129,7 +134,7 @@ impl Server {
                     .iter()
                     .position(|&p| p == path)
                     .ok_or(404u16)?;
-                front.route(i).await
+                front.route(i, req.headers().get("x-request-id")).await
             }
             _ => Err(404),
         }
@@ -149,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "gradual" | "instant" => {
             let front = Arc::new(Front {
+                proxy: PROXY,
                 policy: Mutex::new(Router::default()),
                 active: std::array::from_fn(|_| Semaphore::new(96)),
                 gradual: mode == "gradual",
@@ -199,6 +205,42 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
+    async fn visitor_id_reaches_the_selected_proxy() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let mut router = Router::default();
+        router.observe(0, true, Instant::now());
+        let server = Server::Router(Arc::new(Front {
+            proxy: listener.local_addr().unwrap().port(),
+            policy: Mutex::new(router),
+            active: std::array::from_fn(|_| Semaphore::new(96)),
+            gradual: true,
+        }));
+        let request = Request::get("/b")
+            .header("x-request-id", "v12")
+            .body(())
+            .unwrap();
+        let proxy = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new((&mut stream).take(8192)).lines();
+            let mut found = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                found |= line.eq_ignore_ascii_case("x-request-id: v12");
+            }
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            found
+        };
+        let (found, reply) = tokio::join!(proxy, server.handle(request));
+        assert_eq!(reply, Err(503));
+        assert!(found);
+    }
+
+    #[tokio::test]
     async fn proxy_refusals_are_not_transport_errors() {
         let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -216,7 +258,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let ((), reply) = tokio::join!(upstream, fetch(port, "/"));
+        let ((), reply) = tokio::join!(upstream, fetch(port, "/", None));
         assert_eq!(reply, Err(503));
     }
 }
