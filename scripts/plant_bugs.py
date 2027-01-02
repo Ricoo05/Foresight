@@ -17,7 +17,7 @@ BUGS = [
     ("sim.rs", "self.totals.wasted += 1;", "self.totals.answered += 1;", "wasted work counted as answered"),
     ("sim.rs", "(mean / 2, mean.saturating_add(mean / 2).max(1))", "(mean, mean.saturating_add(mean).max(1))", "backoff too long"),
     ("sim.rs", "self.extra_ready += 1;\n                self.fill_slots();", "self.extra_ready += 1;", "a new replica ignores the queue"),
-    ("sim.rs", "as f64 * old / rate", "as f64 * rate / old", "rate change scales the wrong way"),
+    ("sim.rs", "* old / rate", "* rate / old", "rate change scales the wrong way"),
     ("sim.rs", "while to >= self.bucket_end", "while to > self.bucket_end", "slices close late"),
     ("sim.rs", "sim.queue.push_back(index);\n            }", "sim.queue.push_front(index);\n            }", "resumed queue is reversed"),
     ("sim.rs", "saturating_sub(seen.age)", "saturating_sub(0)", "resumed clients forget how long they waited"),

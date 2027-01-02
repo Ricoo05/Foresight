@@ -68,6 +68,19 @@ impl Slow {
             self.arrival_time as u64
         });
     }
+    fn change_rate(&mut self, rate: f64) {
+        let old = std::mem::replace(&mut self.w.arrival_rate, rate);
+        // Keep the remaining fraction of the draw on an absolute clock.
+        // After a pause the next draw starts at the current time.
+        if rate > 0.0 && self.arrival.is_some() {
+            let now = self.now as f64;
+            self.arrival_time = now + (self.arrival_time - now) * old / rate;
+            self.arrival = Some(self.arrival_time as Micros);
+        } else {
+            self.arrival_time = self.now as f64;
+            self.plan_arrival();
+        }
+    }
     fn scale(&mut self) {
         // Latest to be ready goes first, which also cancels starting ones first.
         while self.replicas_ready.len() > self.p.extra_replicas as usize {
@@ -252,6 +265,15 @@ impl Slow {
 
 #[test]
 fn engine_matches_the_slow_simulator_exactly() {
+    compare(false);
+}
+
+#[test]
+fn changing_rates_match_the_slow_simulator_exactly() {
+    compare(true);
+}
+
+fn compare(vary_rate: bool) {
     let cases = std::env::var("CASES").map_or(3_000, |v| v.parse().unwrap());
     let mut g = Gen(0x5eed);
     for case in 0..cases {
@@ -291,6 +313,11 @@ fn engine_matches_the_slow_simulator_exactly() {
                 let mean = g.pick(&[2, 40, 120]) * MILLI;
                 fast.set_service_mean(mean);
                 slow.w.service_mean = mean;
+            }
+            if vary_rate && g.below(3) == 0 {
+                let rate = g.pick(&[0.0, 20.0, 300.0]) * g.range(0.5, 1.5);
+                fast.set_arrival_rate(rate);
+                slow.change_rate(rate);
             }
         }
     }
