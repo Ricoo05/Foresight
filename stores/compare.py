@@ -1,0 +1,138 @@
+"""Run the same open-loop visitors against fresh clusters in both orders."""
+import asyncio
+import json
+import os
+import random
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cluster import Cluster, KEYS, NODE, SHARDS, ready
+from lab import (ROOT, SEEDS, Budget, Children, at, build, http, measuring,
+                 now, run, stats, wait_for)
+from verify import require, verify
+
+CASES = ("day", "rush", "hot", "leader", "pause", "two")
+HERE = Path(__file__).resolve().parent
+START, END, FINISH = 11, 15, 17
+SLOW = 115
+
+
+def schedule(case, seed):
+    rng = random.Random(seed)
+    arrivals = []
+    for a, b in [(0, START), (START, END), (END, FINISH)]:
+        surge = case if a == START else ""
+        rate = 60 if surge in ("hot", "rush") else 27
+        t = a
+        while (t := t + rng.expovariate(rate)) < b:
+            s = 0 if surge == "hot" and rng.random() < .55 else rng.randrange(5)
+            uid = f"v{seed}-{len(arrivals)}"
+            value = uid if rng.random() < .75 else None
+            arrivals.append((t, s, uid, value, rng.uniform(.28, .38), rng.uniform(.03, .09)))
+    return arrivals
+
+
+async def visitor(plan, origin, front, budget, sent, confirmed, reads):
+    t, s, uid, value, patience, backoff = plan
+    key = KEYS[s]
+    due = origin + t
+    deadline = due + .8
+    await at(due)
+    codes = []
+    ok = False
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(backoff)
+        if now() >= deadline:
+            break
+        if not budget.admit(now()):
+            codes.append("cap")
+            break
+        if value is not None:
+            sent[key, uid] = value
+        try:
+            async with asyncio.timeout(min(patience, deadline - now())):
+                code, body = await http(front+s, f"/{s}/{key}", uid, value)
+        except TimeoutError:
+            code = "timeout"
+        except (OSError, asyncio.IncompleteReadError):
+            code = "disconnect"
+        codes.append(str(code))
+        if code == 200:
+            reply = json.loads(body)
+            receipt = (reply["version"], reply["value"])
+            require(reply["status"] == "ok", "false success")
+            if value is None:
+                reads.append((key, receipt))
+            else:
+                require(reply["value"] == value, "wrong confirmation")
+                confirmed[key, uid] = receipt
+            ok = now() <= deadline
+            break
+        require(code in ("timeout", "disconnect", 502, 503, 504), f"unexpected HTTP {code}")
+    return dict(shard=s, during=START <= t < END, ok=ok, ms=round((now()-due)*1000, 2),
+                codes=codes, write=value is not None)
+
+
+async def trial(case, protected, plans):
+    delay = SLOW if case in ("rush", "hot") else 0
+    budget = Budget(100 if delay else 55)
+    with measuring(), TemporaryDirectory() as tmp:
+        with closing(Children()) as children:
+            cluster = Cluster(tmp, children)
+            confirmed = await cluster.boot(case, protected, delay)
+            sent = {pair: v for pair, (_, v) in confirmed.items()}
+            reads = []
+            await asyncio.sleep(1)
+            origin = now()
+            async with asyncio.TaskGroup() as tasks:
+                fault = tasks.create_task(cluster.fault(case, origin+START, origin+END))
+                visitors = [tasks.create_task(visitor(plan, origin, cluster.front, budget,
+                                                      sent, confirmed, reads)) for plan in plans]
+            await asyncio.sleep(1.6)  # Drain calls whose visitors left.
+            await wait_for(ready, children)
+            children.check()
+        check = verify(Path(tmp), sent, confirmed, reads)
+        rows = [task.result() for task in visitors]
+        info = dict(fault=fault.result(), audit=check, peak_attempts=budget.peak,
+                    outcomes=dict(Counter(code for r in rows for code in r["codes"])),
+                    retries=sum(len(r["codes"]) == 2 for r in rows))
+        return rows, info
+
+
+def summary(rows):
+    def group(part):
+        return dict(total=stats(part), shards=[stats([r for r in part if r["shard"] == s])
+                                                for s in SHARDS])
+    return dict(full=group(rows), event=group([r for r in rows if r["during"]]))
+
+
+async def main():
+    build(ROOT, "-p", "foresight")
+    build(HERE)
+    native = Path(os.environ.get("QUORUM_LAB", ROOT.parent / "quorum-lab")) / "native"
+    build(native, "--target-dir", NODE.parents[1])
+    out = HERE / "results"
+    out.mkdir(exist_ok=True)
+    combined = []
+    with (out / "runs.jsonl").open("w") as file:
+        for case in CASES:
+            both = {False: [], True: []}
+            for seed in SEEDS:
+                plans = schedule(case, seed)
+                for protected in (seed % 2 == 0, seed % 2 != 0):
+                    print(case, seed, "protected" if protected else "direct", flush=True)
+                    rows, info = await trial(case, protected, plans)
+                    result = dict(case=case, seed=seed, protected=protected, **info, **summary(rows))
+                    print(json.dumps(result), file=file, flush=True)
+                    print(stats(rows), info, flush=True)
+                    both[protected].extend(rows)
+            for mode, rows in both.items():
+                combined.append(dict(case=case, protected=mode, **summary(rows)))
+    (out / "summary.json").write_text(json.dumps(combined, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    run(main)
