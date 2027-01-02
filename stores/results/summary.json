@@ -1,0 +1,1010 @@
+[
+  {
+    "case": "day",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 938,
+        "pct": 100.0,
+        "p99_ms": 254.6
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 219.39
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 391.72
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 159.7
+        },
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 420.98
+        },
+        {
+          "visitors": 196,
+          "on_time": 196,
+          "pct": 100.0,
+          "p99_ms": 397.7
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 223,
+        "pct": 100.0,
+        "p99_ms": 31.46
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 39,
+          "pct": 100.0,
+          "p99_ms": 39.31
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 27.19
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 31.46
+        },
+        {
+          "visitors": 44,
+          "on_time": 44,
+          "pct": 100.0,
+          "p99_ms": 18.11
+        },
+        {
+          "visitors": 49,
+          "on_time": 49,
+          "pct": 100.0,
+          "p99_ms": 31.62
+        }
+      ]
+    }
+  },
+  {
+    "case": "day",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 938,
+        "pct": 100.0,
+        "p99_ms": 35.17
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 29.38
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 28.18
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 61.32
+        },
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 50.6
+        },
+        {
+          "visitors": 196,
+          "on_time": 196,
+          "pct": 100.0,
+          "p99_ms": 63.55
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 223,
+        "pct": 100.0,
+        "p99_ms": 23.55
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 39,
+          "pct": 100.0,
+          "p99_ms": 18.34
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 17.81
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 29.02
+        },
+        {
+          "visitors": 44,
+          "on_time": 44,
+          "pct": 100.0,
+          "p99_ms": 23.55
+        },
+        {
+          "visitors": 49,
+          "on_time": 49,
+          "pct": 100.0,
+          "p99_ms": 26.57
+        }
+      ]
+    }
+  },
+  {
+    "case": "rush",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 1186,
+        "on_time": 744,
+        "pct": 62.73,
+        "p99_ms": 800.92
+      },
+      "shards": [
+        {
+          "visitors": 244,
+          "on_time": 164,
+          "pct": 67.21,
+          "p99_ms": 800.57
+        },
+        {
+          "visitors": 221,
+          "on_time": 151,
+          "pct": 68.33,
+          "p99_ms": 800.3
+        },
+        {
+          "visitors": 239,
+          "on_time": 124,
+          "pct": 51.88,
+          "p99_ms": 801.08
+        },
+        {
+          "visitors": 239,
+          "on_time": 153,
+          "pct": 64.02,
+          "p99_ms": 800.76
+        },
+        {
+          "visitors": 243,
+          "on_time": 152,
+          "pct": 62.55,
+          "p99_ms": 801.02
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 489,
+        "on_time": 131,
+        "pct": 26.79,
+        "p99_ms": 801.16
+      },
+      "shards": [
+        {
+          "visitors": 88,
+          "on_time": 33,
+          "pct": 37.5,
+          "p99_ms": 801.59
+        },
+        {
+          "visitors": 92,
+          "on_time": 29,
+          "pct": 31.52,
+          "p99_ms": 800.91
+        },
+        {
+          "visitors": 114,
+          "on_time": 17,
+          "pct": 14.91,
+          "p99_ms": 801.11
+        },
+        {
+          "visitors": 94,
+          "on_time": 32,
+          "pct": 34.04,
+          "p99_ms": 801.5
+        },
+        {
+          "visitors": 101,
+          "on_time": 20,
+          "pct": 19.8,
+          "p99_ms": 801.05
+        }
+      ]
+    }
+  },
+  {
+    "case": "rush",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 1186,
+        "on_time": 725,
+        "pct": 61.13,
+        "p99_ms": 789.5
+      },
+      "shards": [
+        {
+          "visitors": 244,
+          "on_time": 148,
+          "pct": 60.66,
+          "p99_ms": 800.18
+        },
+        {
+          "visitors": 221,
+          "on_time": 143,
+          "pct": 64.71,
+          "p99_ms": 716.73
+        },
+        {
+          "visitors": 239,
+          "on_time": 127,
+          "pct": 53.14,
+          "p99_ms": 796.31
+        },
+        {
+          "visitors": 239,
+          "on_time": 165,
+          "pct": 69.04,
+          "p99_ms": 756.09
+        },
+        {
+          "visitors": 243,
+          "on_time": 142,
+          "pct": 58.44,
+          "p99_ms": 789.5
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 489,
+        "on_time": 202,
+        "pct": 41.31,
+        "p99_ms": 752.07
+      },
+      "shards": [
+        {
+          "visitors": 88,
+          "on_time": 44,
+          "pct": 50.0,
+          "p99_ms": 431.91
+        },
+        {
+          "visitors": 92,
+          "on_time": 33,
+          "pct": 35.87,
+          "p99_ms": 788.78
+        },
+        {
+          "visitors": 114,
+          "on_time": 42,
+          "pct": 36.84,
+          "p99_ms": 732.19
+        },
+        {
+          "visitors": 94,
+          "on_time": 55,
+          "pct": 58.51,
+          "p99_ms": 429.5
+        },
+        {
+          "visitors": 101,
+          "on_time": 28,
+          "pct": 27.72,
+          "p99_ms": 789.5
+        }
+      ]
+    }
+  },
+  {
+    "case": "hot",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 1158,
+        "on_time": 779,
+        "pct": 67.27,
+        "p99_ms": 800.8
+      },
+      "shards": [
+        {
+          "visitors": 424,
+          "on_time": 127,
+          "pct": 29.95,
+          "p99_ms": 801.21
+        },
+        {
+          "visitors": 183,
+          "on_time": 162,
+          "pct": 88.52,
+          "p99_ms": 800.3
+        },
+        {
+          "visitors": 178,
+          "on_time": 150,
+          "pct": 84.27,
+          "p99_ms": 799.68
+        },
+        {
+          "visitors": 193,
+          "on_time": 167,
+          "pct": 86.53,
+          "p99_ms": 769.83
+        },
+        {
+          "visitors": 180,
+          "on_time": 173,
+          "pct": 96.11,
+          "p99_ms": 731.89
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 454,
+        "on_time": 159,
+        "pct": 35.02,
+        "p99_ms": 801.21
+      },
+      "shards": [
+        {
+          "visitors": 273,
+          "on_time": 4,
+          "pct": 1.47,
+          "p99_ms": 802.05
+        },
+        {
+          "visitors": 48,
+          "on_time": 37,
+          "pct": 77.08,
+          "p99_ms": 793.45
+        },
+        {
+          "visitors": 48,
+          "on_time": 43,
+          "pct": 89.58,
+          "p99_ms": 736.64
+        },
+        {
+          "visitors": 43,
+          "on_time": 36,
+          "pct": 83.72,
+          "p99_ms": 783.59
+        },
+        {
+          "visitors": 42,
+          "on_time": 39,
+          "pct": 92.86,
+          "p99_ms": 687.25
+        }
+      ]
+    }
+  },
+  {
+    "case": "hot",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 1158,
+        "on_time": 748,
+        "pct": 64.59,
+        "p99_ms": 782.19
+      },
+      "shards": [
+        {
+          "visitors": 424,
+          "on_time": 156,
+          "pct": 36.79,
+          "p99_ms": 796.51
+        },
+        {
+          "visitors": 183,
+          "on_time": 155,
+          "pct": 84.7,
+          "p99_ms": 709.49
+        },
+        {
+          "visitors": 178,
+          "on_time": 132,
+          "pct": 74.16,
+          "p99_ms": 795.2
+        },
+        {
+          "visitors": 193,
+          "on_time": 153,
+          "pct": 79.27,
+          "p99_ms": 764.58
+        },
+        {
+          "visitors": 180,
+          "on_time": 152,
+          "pct": 84.44,
+          "p99_ms": 800.8
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 454,
+        "on_time": 211,
+        "pct": 46.48,
+        "p99_ms": 685.86
+      },
+      "shards": [
+        {
+          "visitors": 273,
+          "on_time": 60,
+          "pct": 21.98,
+          "p99_ms": 312.01
+        },
+        {
+          "visitors": 48,
+          "on_time": 39,
+          "pct": 81.25,
+          "p99_ms": 708.64
+        },
+        {
+          "visitors": 48,
+          "on_time": 43,
+          "pct": 89.58,
+          "p99_ms": 667.66
+        },
+        {
+          "visitors": 43,
+          "on_time": 38,
+          "pct": 88.37,
+          "p99_ms": 285.74
+        },
+        {
+          "visitors": 42,
+          "on_time": 31,
+          "pct": 73.81,
+          "p99_ms": 800.22
+        }
+      ]
+    }
+  },
+  {
+    "case": "leader",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 922,
+        "pct": 98.29,
+        "p99_ms": 73.31
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 180,
+          "pct": 95.74,
+          "p99_ms": 86.68
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 102.06
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 56.86
+        },
+        {
+          "visitors": 188,
+          "on_time": 185,
+          "pct": 98.4,
+          "p99_ms": 74.89
+        },
+        {
+          "visitors": 196,
+          "on_time": 191,
+          "pct": 97.45,
+          "p99_ms": 73.31
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 207,
+        "pct": 92.83,
+        "p99_ms": 83.01
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 31,
+          "pct": 79.49,
+          "p99_ms": 95.24
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 20.3
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 19.57
+        },
+        {
+          "visitors": 44,
+          "on_time": 41,
+          "pct": 93.18,
+          "p99_ms": 83.01
+        },
+        {
+          "visitors": 49,
+          "on_time": 44,
+          "pct": 89.8,
+          "p99_ms": 73.31
+        }
+      ]
+    }
+  },
+  {
+    "case": "leader",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 928,
+        "pct": 98.93,
+        "p99_ms": 67.07
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 178,
+          "pct": 94.68,
+          "p99_ms": 106.22
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 28.13
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 23.13
+        },
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 21.04
+        },
+        {
+          "visitors": 196,
+          "on_time": 196,
+          "pct": 100.0,
+          "p99_ms": 43.53
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 214,
+        "pct": 95.96,
+        "p99_ms": 86.06
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 30,
+          "pct": 76.92,
+          "p99_ms": 106.23
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 16.85
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 19.59
+        },
+        {
+          "visitors": 44,
+          "on_time": 44,
+          "pct": 100.0,
+          "p99_ms": 20.57
+        },
+        {
+          "visitors": 49,
+          "on_time": 49,
+          "pct": 100.0,
+          "p99_ms": 18.96
+        }
+      ]
+    }
+  },
+  {
+    "case": "pause",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 938,
+        "pct": 100.0,
+        "p99_ms": 66.39
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 33.82
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 52.2
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 67.23
+        },
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 90.85
+        },
+        {
+          "visitors": 196,
+          "on_time": 196,
+          "pct": 100.0,
+          "p99_ms": 96.73
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 223,
+        "pct": 100.0,
+        "p99_ms": 67.23
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 39,
+          "pct": 100.0,
+          "p99_ms": 31.61
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 31.25
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 67.23
+        },
+        {
+          "visitors": 44,
+          "on_time": 44,
+          "pct": 100.0,
+          "p99_ms": 66.39
+        },
+        {
+          "visitors": 49,
+          "on_time": 49,
+          "pct": 100.0,
+          "p99_ms": 82.28
+        }
+      ]
+    }
+  },
+  {
+    "case": "pause",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 937,
+        "pct": 99.89,
+        "p99_ms": 29.71
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 188,
+          "pct": 100.0,
+          "p99_ms": 28.16
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 26.56
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 29.71
+        },
+        {
+          "visitors": 188,
+          "on_time": 187,
+          "pct": 99.47,
+          "p99_ms": 441.7
+        },
+        {
+          "visitors": 196,
+          "on_time": 196,
+          "pct": 100.0,
+          "p99_ms": 20.28
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 222,
+        "pct": 99.55,
+        "p99_ms": 420.94
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 39,
+          "pct": 100.0,
+          "p99_ms": 20.67
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 26.56
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 29.71
+        },
+        {
+          "visitors": 44,
+          "on_time": 43,
+          "pct": 97.73,
+          "p99_ms": 719.18
+        },
+        {
+          "visitors": 49,
+          "on_time": 49,
+          "pct": 100.0,
+          "p99_ms": 19.58
+        }
+      ]
+    }
+  },
+  {
+    "case": "two",
+    "protected": false,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 838,
+        "pct": 89.34,
+        "p99_ms": 409.6
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 147,
+          "pct": 78.19,
+          "p99_ms": 589.61
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 16.02
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 27.12
+        },
+        {
+          "visitors": 188,
+          "on_time": 180,
+          "pct": 95.74,
+          "p99_ms": 72.78
+        },
+        {
+          "visitors": 196,
+          "on_time": 145,
+          "pct": 73.98,
+          "p99_ms": 673.28
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 127,
+        "pct": 56.95,
+        "p99_ms": 673.28
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 0,
+          "pct": 0.0,
+          "p99_ms": 801.05
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 13.59
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 27.12
+        },
+        {
+          "visitors": 44,
+          "on_time": 36,
+          "pct": 81.82,
+          "p99_ms": 84.37
+        },
+        {
+          "visitors": 49,
+          "on_time": 0,
+          "pct": 0.0,
+          "p99_ms": 787.87
+        }
+      ]
+    }
+  },
+  {
+    "case": "two",
+    "protected": true,
+    "full": {
+      "total": {
+        "visitors": 938,
+        "on_time": 837,
+        "pct": 89.23,
+        "p99_ms": 100.12
+      },
+      "shards": [
+        {
+          "visitors": 188,
+          "on_time": 146,
+          "pct": 77.66,
+          "p99_ms": 93.35
+        },
+        {
+          "visitors": 179,
+          "on_time": 179,
+          "pct": 100.0,
+          "p99_ms": 26.58
+        },
+        {
+          "visitors": 187,
+          "on_time": 187,
+          "pct": 100.0,
+          "p99_ms": 32.51
+        },
+        {
+          "visitors": 188,
+          "on_time": 183,
+          "pct": 97.34,
+          "p99_ms": 71.67
+        },
+        {
+          "visitors": 196,
+          "on_time": 142,
+          "pct": 72.45,
+          "p99_ms": 537.41
+        }
+      ]
+    },
+    "event": {
+      "total": {
+        "visitors": 223,
+        "on_time": 130,
+        "pct": 58.3,
+        "p99_ms": 530.33
+      },
+      "shards": [
+        {
+          "visitors": 39,
+          "on_time": 0,
+          "pct": 0.0,
+          "p99_ms": 96.52
+        },
+        {
+          "visitors": 38,
+          "on_time": 38,
+          "pct": 100.0,
+          "p99_ms": 13.76
+        },
+        {
+          "visitors": 53,
+          "on_time": 53,
+          "pct": 100.0,
+          "p99_ms": 19.75
+        },
+        {
+          "visitors": 44,
+          "on_time": 39,
+          "pct": 88.64,
+          "p99_ms": 71.67
+        },
+        {
+          "visitors": 49,
+          "on_time": 0,
+          "pct": 0.0,
+          "p99_ms": 588.86
+        }
+      ]
+    }
+  }
+]
