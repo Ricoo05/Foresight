@@ -123,3 +123,45 @@ async fn oversized_unframed_and_slow_replies_fail() {
         assert!(data.starts_with(&format!("HTTP/1.1 {status}")));
     }
 }
+
+#[tokio::test]
+async fn excess_clients_wait_outside_the_gateway() {
+    let db = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let http = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let addr = http.local_addr().unwrap();
+    let gw = Gateway {
+        lane: 2,
+        port: db.local_addr().unwrap().port(),
+        slots: Semaphore::new(CONNECTIONS + 1),
+        delay: Duration::ZERO,
+    };
+    tokio::spawn(gw.serve(http));
+    let mut clients = Vec::new();
+    let mut sockets = Vec::new();
+    for _ in 0..=CONNECTIONS {
+        let mut visitor = TcpStream::connect(addr).await.unwrap();
+        visitor
+            .write_all(b"GET /2/order/1842 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        clients.push(visitor);
+    }
+    for _ in 0..CONNECTIONS {
+        sockets.push(
+            timeout(Duration::from_secs(1), db.accept())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(50), db.accept())
+            .await
+            .is_err()
+    );
+    clients.remove(0);
+    timeout(Duration::from_secs(1), db.accept())
+        .await
+        .unwrap()
+        .unwrap();
+}
