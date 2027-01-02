@@ -879,3 +879,91 @@ async fn an_event_stream_for_a_visitor_who_left_is_closed() {
     let c = settle(&s.proxy).await;
     assert_eq!((c.hung_up, c.wasted), (1, 1), "{c:?}");
 }
+
+/// A site that answers `/quick` at once and lets everybody else wait for a permit.
+/// Afterwards it may say that it is overloaded.
+async fn waiting_room(permits: &Arc<Semaphore>, busy: bool) -> String {
+    let permits = permits.clone();
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let address = door.local_addr().to_string();
+    let handle = move |visit: Visit| {
+        let permits = permits.clone();
+        async move {
+            let mut answer = Response::new(Empty::new().map_err(Into::into).boxed_unsync());
+            if visit.request.uri().path() != "/quick" {
+                permits.acquire().await.unwrap().forget();
+                if busy {
+                    *answer.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                }
+            }
+            answer
+        }
+    };
+    tokio::spawn(door.serve(handle, watch::channel(false).1));
+    address
+}
+
+/// Fill a waiting room with 16 visitors who will leave, 16 who stay and one more who
+/// will leave. Returns the proxy, those who leave and those who stay.
+async fn fill(permits: &Arc<Semaphore>, busy: bool) -> (Setup, Vec<TcpStream>, Vec<TcpStream>) {
+    let site = waiting_room(permits, busy).await;
+    let s = setup(Policy::default()).await;
+    s.proxy.remove_replica(0);
+    s.proxy.add_replica(origin(&site), false);
+    let (mut leave, mut stay) = (Vec::new(), Vec::new());
+    for i in 0..33 {
+        let mut stream = TcpStream::connect(&s.address).await.unwrap();
+        stream.write_all(&get("/", "")).await.unwrap();
+        until("it is inside", || s.proxy.inflight() == i + 1).await;
+        let list = if (16..32).contains(&i) {
+            &mut stay
+        } else {
+            &mut leave
+        };
+        list.push(stream);
+    }
+    (s, leave, stay)
+}
+
+async fn leave(s: &Setup, stream: TcpStream) {
+    let before = s.proxy.counters().hung_up;
+    drop(stream);
+    until("it is gone", || s.proxy.counters().hung_up > before).await;
+}
+
+async fn quick_answers(s: &Setup) {
+    for _ in 0..8 {
+        let reply = raw(&s.address, &get("/quick", "")).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+}
+
+/// Requests are cancelled to find out what the site does. Then all goes quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_requests_do_not_wait_for_somebody_to_look() {
+    for draining in [false, true] {
+        let permits = Arc::new(Semaphore::new(0));
+        let (s, mut leaving, staying) = fill(&permits, false).await;
+        let last = leaving.remove(0);
+        for stream in leaving.into_iter().rev() {
+            leave(&s, stream).await;
+        }
+        quick_answers(&s).await;
+        leave(&s, last).await;
+        permits.add_permits(100);
+        for mut stream in staying {
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        }
+        until("nothing is left inside", || {
+            if draining {
+                s.proxy.drain_replica(1)
+            } else {
+                s.proxy.inflight() == 0
+            }
+        })
+        .await;
+        settle(&s.proxy).await;
+    }
+}

@@ -105,6 +105,8 @@ struct Core {
     replicas: Vec<Replica>,
     starting: Vec<Micros>,
     active: HashMap<u64, Active>,
+    /// Answers that have begun, oldest first, to find those that have become streams.
+    begun: VecDeque<(Micros, u64)>,
     clients: HashMap<Box<str>, Client_>,
     /// Guessed names that turned out to belong to several visitors, and when.
     shared: HashMap<Box<str>, Micros>,
@@ -225,6 +227,7 @@ impl Proxy {
                 replicas: Vec::new(),
                 starting: Vec::new(),
                 active: HashMap::new(),
+                begun: VecDeque::new(),
                 clients: HashMap::new(),
                 shared: HashMap::new(),
                 failures: VecDeque::new(),
@@ -292,6 +295,7 @@ impl Proxy {
     /// Stop sending new requests. Returns true once nothing is left inside.
     pub fn drain_replica(&self, id: u32) -> bool {
         let mut core = self.core();
+        core.tidy(self.now());
         let Some(r) = core.replicas.iter_mut().find(|r| r.id == id) else {
             return true;
         };
@@ -329,7 +333,9 @@ impl Proxy {
     }
 
     pub fn inflight(&self) -> u32 {
-        self.core().active.len() as u32
+        let mut core = self.core();
+        core.tidy(self.now());
+        core.active.len() as u32
     }
 
     /// Replicas able to serve: the usual ones, then extra ones.
@@ -346,10 +352,8 @@ impl Proxy {
 
     pub fn look(&self) -> Look {
         let now = self.now();
-        self.let_streams_go(now);
         let mut core = self.core();
-        core.forget_the_gone(now);
-        core.settle_the_trial(now);
+        core.tidy(now);
         let usual = core.replicas.iter().filter(|r| r.up && !r.extra).count() as u32;
         let extra_ready = core
             .replicas
@@ -408,7 +412,7 @@ impl Proxy {
             tokio::select! {
                 () = &mut serve => break,
                 () = tokio::time::sleep(Duration::from_millis(250)) => {
-                    self.let_streams_go(self.now());
+                    self.core().tidy(self.now());
                 }
             }
         }
@@ -543,8 +547,7 @@ impl Proxy {
         let now = self.now();
         let mut guard = self.core();
         let core = &mut *guard;
-        // A lane using only fixed limits may never call look().
-        core.forget_the_gone(now);
+        core.tidy(now);
         let key = core.next_key;
         core.next_key += 1;
         let sure = id.as_ref().is_some_and(|id| id.sure);
@@ -582,7 +585,6 @@ impl Proxy {
                 },
             );
         }
-        core.settle_the_trial(now);
         let inside = core.active.len() as u32;
         let refused = match core.gate.admit(attempt > 0, inside) {
             Verdict::Admit => None,
@@ -631,24 +633,11 @@ impl Proxy {
 
     /// The answer has begun to arrive.
     fn answering(&self, key: u64, ok: bool, took: Option<Micros>) {
+        let mut core = self.core();
         let now = self.now();
-        if let Some(active) = self.core().active.get_mut(&key).filter(|_| ok) {
+        if let Some(active) = core.active.get_mut(&key).filter(|_| ok) {
             active.answering = Some((now, took));
-        }
-    }
-
-    /// Stop counting answers that have become downloads or streams.
-    fn let_streams_go(&self, now: Micros) {
-        let streams: Vec<(u64, Option<Micros>)> = self
-            .core()
-            .active
-            .iter()
-            .filter_map(|(key, a)| Some((*key, a.answering?)))
-            .filter(|(_, (at, _))| at + STREAMING_AFTER < now)
-            .map(|(key, (_, took))| (key, took))
-            .collect();
-        for (key, took) in streams {
-            self.finish(key, true, took);
+            core.begun.push_back((now, key));
         }
     }
 
@@ -698,12 +687,40 @@ impl Proxy {
 
     fn settle(&self, key: u64, ok: bool, done: bool, took: Option<Micros>) {
         let now = self.now();
-        let mut core = self.core();
-        let Some(active) = core.take_out(now, key, done) else {
+        self.core().settle(now, key, ok, done, took);
+    }
+}
+
+impl Core {
+    /// Everything that is due because time has passed. Each request does this first, so
+    /// that the limits hold even if the planner never looks. It costs little, because
+    /// each thing that is due is at the front of a queue and is dealt with once.
+    fn tidy(&mut self, now: Micros) {
+        self.let_streams_go(now);
+        self.forget_the_gone(now);
+        self.settle_the_trial(now);
+    }
+
+    /// Stop counting answers that have become downloads or streams.
+    fn let_streams_go(&mut self, now: Micros) {
+        while self
+            .begun
+            .front()
+            .is_some_and(|b| b.0 + STREAMING_AFTER < now)
+        {
+            let key = self.begun.pop_front().expect("just seen").1;
+            if let Some((_, took)) = self.active.get(&key).and_then(|a| a.answering) {
+                self.settle(now, key, true, true, took);
+            }
+        }
+    }
+
+    fn settle(&mut self, now: Micros, key: u64, ok: bool, done: bool, took: Option<Micros>) {
+        let Some(active) = self.take_out(now, key, done) else {
             return;
         };
         if done {
-            core.finished(now, key, active.replica);
+            self.finished(now, key, active.replica);
         }
         if ok {
             // Backends that do not report their own timing are timed from here, but
@@ -713,28 +730,26 @@ impl Proxy {
                 end.saturating_sub(active.since)
             });
             if let Some(took) = took.or(own) {
-                core.estimator.served(now, took);
+                self.estimator.served(now, took);
             }
         }
         if !active.waiting {
-            core.counters.wasted += 1;
+            self.counters.wasted += 1;
         } else if ok {
-            core.counters.answered += 1;
-            core.estimator
+            self.counters.answered += 1;
+            self.estimator
                 .answered(now, now.saturating_sub(active.since));
             if let Some(id) = active.id
-                && core.clients.get(&id).is_some_and(|c| c.key == key)
+                && self.clients.get(&id).is_some_and(|c| c.key == key)
             {
-                core.clients.remove(&id);
+                self.clients.remove(&id);
             }
         } else {
-            core.counters.errors += 1;
-            core.client_failed(now, active.id.as_deref(), key);
+            self.counters.errors += 1;
+            self.client_failed(now, active.id.as_deref(), key);
         }
     }
-}
 
-impl Core {
     fn take_out(&mut self, now: Micros, key: u64, done: bool) -> Option<Active> {
         let active = self.active.remove(&key)?;
         self.estimator.left(now, done);
