@@ -41,14 +41,16 @@ async def visitor(plan, origin, front, budget, sent, confirmed, reads):
     deadline = due + .8
     await at(due)
     codes = []
+    refused = None
     ok = False
     for attempt in range(2):
         if attempt:
             await asyncio.sleep(backoff)
         if now() >= deadline:
+            refused = "deadline"
             break
-        if not budget.admit(now()):
-            codes.append("cap")
+        if not budget.admit(now(), s if attempt else None):
+            refused = "retry" if attempt else "first"
             break
         # A retry of a PUT may replay its first attempt. Every GET runs again.
         if not attempt or value is None:
@@ -80,12 +82,13 @@ async def visitor(plan, origin, front, budget, sent, confirmed, reads):
             break
         require(code in ("timeout", "disconnect", 502, 503, 504), f"unexpected HTTP {code}")
     return dict(shard=s, during=START <= t < END, ok=ok, ms=round((now()-due)*1000, 2),
-                codes=codes, write=value is not None)
+                codes=codes, refused=refused)
 
 
 async def trial(case, protected, plans):
     delay = SLOW if case in ("rush", "hot") else 0
-    budget = Budget(100 if delay else 55)
+    # Allow room for all first visits even when a single shard has many retries.
+    budget = Budget(100, retries_per_shard=4) if delay else Budget(55, retries_per_shard=3)
     async with measurement():
         with TemporaryDirectory() as tmp:
             with closing(Children()) as children:
@@ -106,6 +109,7 @@ async def trial(case, protected, plans):
             rows = [task.result() for task in visitors]
             info = dict(fault=fault.result(), audit=check, peak_attempts=budget.peak,
                         outcomes=dict(Counter(code for r in rows for code in r["codes"])),
+                        not_sent=dict(Counter(r["refused"] for r in rows if r["refused"])),
                         retries=sum(len(r["codes"]) == 2 for r in rows))
             return rows, info
 

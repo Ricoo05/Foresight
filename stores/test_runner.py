@@ -77,3 +77,32 @@ lab.run(main)
                 patch("cluster.http", fake), patch.object(lab.Children, "start"):
             with self.assertRaises(ValueError):
                 asyncio.run(Cluster(".", lab.Children()).boot("day", False, 0))
+
+    def test_retry_cap_does_not_count_as_a_second_request(self):
+        async def busy(*_):
+            return 503, b""
+        with patch.object(compare, "http", busy):
+            row = asyncio.run(compare.visitor((0, 1, "u", "v", .35, 0),
+                              compare.now(), 1, lab.Budget(1), {}, {}, []))
+        self.assertEqual(row["codes"], ["503"])
+        self.assertEqual(row["refused"], "retry")
+        self.assertFalse(row["ok"])
+
+    def test_hot_retries_do_not_consume_the_other_shards_budget(self):
+        budget = lab.Budget(100, retries_per_shard=4)
+        for _ in range(4):
+            self.assertTrue(budget.admit(1, 0))
+        self.assertFalse(budget.admit(1, 0))
+        for shard in range(1,5):
+            for _ in range(4):
+                self.assertTrue(budget.admit(1, shard))
+        for _ in range(80):
+            self.assertTrue(budget.admit(1))
+        self.assertFalse(budget.admit(1))
+        self.assertTrue(budget.admit(2.01, 0))
+
+    def test_late_arrival_is_reported(self):
+        row = asyncio.run(compare.visitor((0, 0, "u", "v", .35, 0),
+                          compare.now() - 1, 1, lab.Budget(2), {}, {}, []))
+        self.assertEqual(row["refused"], "deadline")
+        self.assertFalse(row["ok"])

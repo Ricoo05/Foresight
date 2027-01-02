@@ -6,7 +6,7 @@ import signal
 import socket
 import subprocess
 import time
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -143,16 +143,21 @@ async def http(port, path, uid, value=None):
 
 class Budget:
     """Never queue late arrivals behind the generator. Count them as failed."""
-    def __init__(self, limit):
+    def __init__(self, limit, retries_per_shard=None):
+        self.retries = (defaultdict(lambda: Budget(retries_per_shard))
+                        if retries_per_shard is not None else None)
         self.limit = limit
         self.starts = deque()
         self.peak = 0
 
-    def admit(self, t):
+    def admit(self, t, retry_shard=None):
         while self.starts and t - self.starts[0] > 1:
             self.starts.popleft()
         if len(self.starts) >= self.limit:
             return False
+        if self.retries is not None and retry_shard is not None:
+            if not self.retries[retry_shard].admit(t):
+                return False
         self.starts.append(t)
         self.peak = max(self.peak, len(self.starts))
         return True
