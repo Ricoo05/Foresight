@@ -457,6 +457,10 @@ impl Proxy {
         let proxy = self.clone();
         let work = tokio::spawn(async move {
             if let Err(Ok(unwanted)) = tx.send(proxy.forward(ticket, visit).await) {
+                // The visitor left before the headers. An event stream has no end.
+                if is_event_stream(unwanted.headers()) {
+                    return;
+                }
                 let mut body = unwanted.into_body();
                 let drain = async { while let Some(Ok(_)) = body.frame().await {} };
                 let _ = tokio::time::timeout(UPSTREAM_TIMEOUT, drain).await;

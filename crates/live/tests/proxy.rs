@@ -854,3 +854,28 @@ async fn fixed_lane_expires_guessed_retries_even_without_look() {
     let c = settle(&s.proxy).await;
     assert_eq!((c.arrivals, c.errors, c.refused), (10, 10, 0));
 }
+
+/// An event stream goes on for as long as somebody listens.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_stream_for_a_visitor_who_left_is_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = origin(&listener.local_addr().unwrap().to_string());
+    let s = setup(Policy::default()).await;
+    s.proxy.remove_replica(0);
+    s.proxy.add_replica(site, false);
+    let mut visitor = TcpStream::connect(&s.address).await.unwrap();
+    visitor.write_all(&get("/events", "")).await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    stream.read_exact(&mut [0; 20]).await.unwrap();
+    drop(visitor);
+    until("the visitor is gone", || s.proxy.counters().hung_up == 1).await;
+    let start = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+    stream.write_all(start).await.unwrap();
+    let began = std::time::Instant::now();
+    while stream.write_all(b"data: tick\n\n").await.is_ok() {
+        sleep(Duration::from_millis(50)).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "still open");
+    }
+    let c = settle(&s.proxy).await;
+    assert_eq!((c.hung_up, c.wasted), (1, 1), "{c:?}");
+}
