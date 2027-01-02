@@ -23,29 +23,33 @@ const PAGES: [&str; 3] = [
     "<h1>Local shop</h1><p>Served by C</p>",
 ];
 
-async fn fetch(i: usize, path: &str) -> Option<Bytes> {
-    let socket = TcpStream::connect((LOCAL, PROXY + i as u16)).await.ok()?;
+async fn fetch(port: u16, path: &str) -> Result<Bytes, u16> {
+    let socket = TcpStream::connect((LOCAL, port))
+        .await
+        .map_err(|_| 502u16)?;
     let (mut tx, conn) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(8192)
         .handshake(TokioIo::new(socket))
         .await
-        .ok()?;
+        .map_err(|_| 502u16)?;
     let request = Request::get(path)
         .header("host", "127.0.0.1")
         .body(Empty::<Bytes>::new())
-        .ok()?;
+        .map_err(|_| 502u16)?;
     // Drive the connection only while this request is alive.
     let response = async move {
-        let response = tx.send_request(request).await.ok()?;
-        if response.status() != 200 {
-            return None;
+        let response = tx.send_request(request).await.map_err(|_| 502u16)?;
+        match response.status().as_u16() {
+            200 => {}
+            status @ (429 | 500..=599) => return Err(status),
+            _ => return Err(502),
         }
         let body = Limited::new(response.into_body(), 1024)
             .collect()
             .await
-            .ok()?
+            .map_err(|_| 502u16)?
             .to_bytes();
-        Some(body)
+        Ok(body)
     };
     tokio::pin!(response);
     tokio::select! {
@@ -63,8 +67,11 @@ struct Front {
 impl Front {
     async fn probe(self: Arc<Self>, site: usize) {
         loop {
-            let ok = matches!(timeout(Duration::from_millis(180),fetch(site,"/health")).await,
-                Ok(Some(data)) if data == "ready");
+            let probe = fetch(PROXY + site as u16, "/health");
+            let ok = matches!(
+                timeout(Duration::from_millis(180), probe).await,
+                Ok(Ok(data)) if data == "ready"
+            );
             self.policy
                 .lock()
                 .unwrap()
@@ -82,7 +89,7 @@ impl Front {
             .pick(origin, self.gradual, busy, Instant::now())
             .ok_or(503u16)?;
         let _active = self.active[i].try_acquire().map_err(|_| 503u16)?;
-        let data = fetch(i, "/").await.ok_or(502u16)?;
+        let data = fetch(PROXY + i as u16, "/").await?;
         if data != PAGES[i] {
             return Err(502);
         }
@@ -183,5 +190,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn proxy_refusals_are_not_transport_errors() {
+        let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new((&mut stream).take(8192)).lines();
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let ((), reply) = tokio::join!(upstream, fetch(port, "/"));
+        assert_eq!(reply, Err(503));
     }
 }

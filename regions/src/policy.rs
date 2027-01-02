@@ -12,18 +12,17 @@ const SPARE: usize = 12;
 #[derive(Default)]
 struct Region {
     up: bool,
-    changed: Option<Instant>,
+    failed_at: Option<Instant>,
+    returned_at: Option<Instant>,
     arrivals: VecDeque<(Instant, usize)>,
 }
 
-impl Region {
-    fn allowance(&self, now: Instant, limit: usize) -> usize {
-        match self.changed {
-            Some(at) if now - at < RAMP => {
-                ((now - at).as_millis() * limit as u128 / RAMP.as_millis()) as usize
-            }
-            _ => limit,
+fn allowance(since: Option<Instant>, now: Instant, limit: usize) -> usize {
+    match since {
+        Some(at) if now - at < RAMP => {
+            ((now - at).as_millis() * limit as u128 / RAMP.as_millis()) as usize
         }
+        _ => limit,
     }
 }
 
@@ -38,7 +37,13 @@ impl Router {
         let region = &mut self.regions[site];
         if up != region.up {
             region.up = up;
-            region.changed = self.started.then_some(now);
+            if self.started {
+                if up {
+                    region.returned_at = Some(now);
+                } else {
+                    region.failed_at = Some(now);
+                }
+            }
         }
         self.started |= self.regions.iter().all(|r| r.up);
     }
@@ -56,12 +61,8 @@ impl Router {
     ) -> Option<usize> {
         let mut order = [0, 1, 2];
         order.sort_by_key(|&i| RTT[origin][i]);
-        let home = &self.regions[origin];
-        let transfer = if home.up {
-            SPARE
-        } else {
-            home.allowance(now, SPARE)
-        };
+        // A short outage must not jump straight to full spillover on return.
+        let transfer = allowance(self.regions[origin].failed_at, now, SPARE);
         for i in order {
             let target = &mut self.regions[i];
             if !target.up {
@@ -71,19 +72,16 @@ impl Router {
                 return Some(i);
             }
             target.arrivals.retain(|&(at, _)| now - at < SECOND);
-            let limit = target.allowance(now, CAPACITY);
-            if i == origin {
-                // A healthy home keeps its own demand. Only meter its return.
-                if limit < CAPACITY && target.arrivals.len() >= limit {
-                    continue;
-                }
-            } else {
-                let imported = target
-                    .arrivals
-                    .iter()
-                    .filter(|&&(_, from)| from != i)
-                    .count();
-                if busy[i] >= 4 || target.arrivals.len() >= limit || imported >= transfer {
+            let limit = allowance(target.returned_at, now, CAPACITY);
+            // Only a fully recovered home accepts local demand without limits.
+            if (i != origin || limit < CAPACITY)
+                && (busy[i] >= super::SLOTS || target.arrivals.len() >= limit)
+            {
+                continue;
+            }
+            if i != origin {
+                let count = |from| target.arrivals.iter().filter(|&&(_, f)| f == from).count();
+                if target.arrivals.len() - count(i) >= SPARE || count(origin) >= transfer {
                     continue;
                 }
             }
@@ -136,6 +134,41 @@ mod tests {
         }
         assert_eq!(r.pick(0, true, [0; 3], t + SECOND * 2), Some(1));
         assert_eq!(r.pick(0, true, [0; 3], t + SECOND * 5), Some(0));
+    }
+
+    #[test]
+    fn brief_outage_does_not_increase_spillover_on_return() {
+        let t = Instant::now();
+        let mut r = healthy(t);
+        r.observe(0, false, t);
+        let back = t + Duration::from_millis(500);
+        assert_eq!(r.pick(0, true, [0; 3], back), Some(1));
+        r.observe(0, true, back);
+        assert_eq!(r.pick(0, true, [0; 3], back), Some(2));
+        assert_eq!(r.pick(0, true, [0; 3], back), None);
+    }
+
+    #[test]
+    fn returning_site_with_no_free_workers_takes_no_transfers() {
+        let t = Instant::now();
+        let mut r = healthy(t);
+        r.observe(0, false, t);
+        r.observe(0, true, t + RAMP);
+        assert_eq!(r.pick(0, true, [4, 0, 0], t + RAMP + SECOND), Some(1));
+    }
+
+    #[test]
+    fn separate_outages_share_the_survivors_spare_capacity() {
+        let t = Instant::now();
+        let mut r = healthy(t);
+        r.observe(0, false, t);
+        r.observe(1, false, t + RAMP);
+        let t = t + RAMP + SECOND;
+        for _ in 0..SPARE - 1 {
+            assert_eq!(r.pick(0, true, [0; 3], t), Some(2));
+        }
+        assert_eq!(r.pick(1, true, [0; 3], t), Some(2));
+        assert_eq!(r.pick(1, true, [0; 3], t), None);
     }
 
     #[test]
