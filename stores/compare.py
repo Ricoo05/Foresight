@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from cluster import Cluster, KEYS, NODE, SHARDS, ready
 from lab import (ROOT, SEEDS, Budget, Children, at, build, http, measuring,
                  now, run, stats, table, wait_for)
-from verify import require, verify
+from verify import receipt_for, require, verify
 
 CASES = ("day", "rush", "hot", "leader", "pause", "two")
 HERE = Path(__file__).resolve().parent
@@ -50,6 +50,11 @@ async def visitor(plan, origin, front, budget, sent, confirmed, reads):
         if not budget.admit(now()):
             codes.append("cap")
             break
+        # A retry of a PUT may replay its first attempt. Every GET runs again.
+        if not attempt or value is None:
+            written = max((n for (k, _), (n, _) in confirmed.items() if k == key), default=0)
+            seen = max((n for k, (n, _) in reads if k == key), default=0)
+            floor = max(written, seen)
         if value is not None:
             sent[key, uid] = value
         try:
@@ -61,13 +66,15 @@ async def visitor(plan, origin, front, budget, sent, confirmed, reads):
             code = "disconnect"
         codes.append(str(code))
         if code == 200:
-            reply = json.loads(body)
-            receipt = (reply["version"], reply["value"])
-            require(reply["status"] == "ok", "false success")
+            receipt = receipt_for(body)
             if value is None:
+                require(receipt[0] >= floor, f"stale read {key} below version {floor}")
+                # This workload writes the request ID as the value.
+                require((key, receipt[1]) in sent, f"read of unsent write {key}")
                 reads.append((key, receipt))
             else:
-                require(reply["value"] == value, "wrong confirmation")
+                require(receipt[0] > floor, f"write did not advance {key} past {floor}")
+                require(receipt[1] == value, "wrong confirmation")
                 confirmed[key, uid] = receipt
             ok = now() <= deadline
             break
