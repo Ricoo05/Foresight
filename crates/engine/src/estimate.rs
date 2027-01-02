@@ -105,6 +105,53 @@ impl Estimator {
         self.learner.as_ref().is_none_or(Learner::ready)
     }
 
+    /// While learning, intervene only if visitors are giving up in numbers
+    /// and work is backing up. Reassess at every tick.
+    pub fn startup_policy(
+        &self,
+        now: Micros,
+        replicas: u32,
+        seen: &crate::Observed,
+    ) -> crate::Policy {
+        let open = crate::Policy::default();
+        let Some(learner) = self.learner.as_ref() else {
+            return open;
+        };
+        if learner.ready() || seen.inflight.is_empty() {
+            return open;
+        }
+        let mut total = 0;
+        let mut gone = 0;
+        for &(_, _, left) in self
+            .waits
+            .iter()
+            .rev()
+            .take_while(|w| now.saturating_sub(w.0) <= 2 * SECOND)
+        {
+            total += 1;
+            gone += u32::from(left);
+        }
+        let Some(patience) = self.typical_patience() else {
+            return open;
+        };
+        // An abandoned backlog can last beyond the sample window. Services
+        // that cancel immediately can instead have a queue full of clients
+        // close to giving up. A few early disconnects are not enough.
+        let abandoned = seen.inflight.iter().filter(|a| !a.client_waiting).count();
+        let backlog = abandoned >= 5 && abandoned * 2 >= seen.inflight.len();
+        let waiting = seen.inflight.iter().any(|a| a.age >= patience / 2);
+        if !backlog && (gone < 5 || gone * 4 < total || !waiting) {
+            return open;
+        }
+        // Follow the fixed policy's half-patience rule with observed throughput.
+        let limit = learner.recent_rate() * patience as f64 / SECOND as f64 / 2.0;
+        crate::Policy {
+            retry_percent: Some(20),
+            inflight_limit: Some((limit as u32).max(replicas).max(1)),
+            extra_replicas: 0,
+        }
+    }
+
     /// Median recent measured capacity. With five-second sampling, 120
     /// observations cover ten busy minutes. Idle time contributes no guesses.
     pub fn ordinary(&self) -> Option<World> {

@@ -177,6 +177,7 @@ pub struct Look {
     pub ordinary: Option<World>,
     /// False while too little has been seen to plan with.
     pub ready: bool,
+    pub startup_policy: Policy,
     pub seen: Observed,
     pub counters: Counters,
 }
@@ -387,6 +388,7 @@ impl Proxy {
             estimate,
             ordinary: core.estimator.ordinary(),
             ready: core.estimator.ready(),
+            startup_policy: core.estimator.startup_policy(now, usual, &seen),
             seen,
             counters: core.counters,
         }

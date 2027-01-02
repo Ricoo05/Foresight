@@ -109,6 +109,22 @@ impl Controller {
         }
     }
 
+    /// Carry the actual limit into the first plan. Keep it through short
+    /// lulls while the remaining clients and their retries are still waiting.
+    pub fn during_startup(&mut self, provisional: Policy) -> Policy {
+        if provisional.inflight_limit.is_some() {
+            self.active = provisional;
+            self.calm = 0;
+        } else if self.active.inflight_limit.is_some() {
+            self.calm += 1;
+            if self.calm >= CALM_PLANS {
+                self.active = provisional;
+                self.calm = 0;
+            }
+        }
+        self.active
+    }
+
     pub fn active(&self) -> Policy {
         self.active
     }

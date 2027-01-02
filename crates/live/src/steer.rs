@@ -134,6 +134,7 @@ fn plan_forever(steering: &Weak<Steering>, proxy: &Weak<Proxy>, mut controller: 
             controller.set_fixed(fixed);
         }
         if !look.ready {
+            proxy.set_policy(controller.during_startup(look.startup_policy));
             steering.state().last = Instant::now();
             continue;
         }

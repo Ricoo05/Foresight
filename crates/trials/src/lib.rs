@@ -213,6 +213,12 @@ pub fn run(
                 changes += u32::from(d.changed);
                 fallback += f64::from(u8::from(d.mode == Mode::Fallback)) / 2.0;
                 decision = Some(d);
+            } else {
+                let provisional =
+                    estimator.startup_policy(now, estimate.world.replicas, &sim.observe());
+                let provisional = controller.during_startup(provisional);
+                changes += u32::from(sim.policy() != provisional);
+                sim.set_policy(provisional);
             }
         }
         if protection == Protection::Adaptive {

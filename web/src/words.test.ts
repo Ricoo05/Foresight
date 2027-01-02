@@ -93,6 +93,10 @@ test('a real website is described in its own words', () => {
   expect(decision(site(0, true), plan(null)).headline).toBe('Your website cannot be reached')
   expect(decision(site(0, true), plan(null)).detail).toContain('http://localhost:3000')
   expect(decision(site(1, false), null).headline).toBe('Learning your website')
+  const busy = site(1, false)
+  busy.lanes[0]!.policy = { ...open, inflight_limit: 12, retry_percent: 20 }
+  expect(decision(busy, null).tone).toBe('acting')
+  expect(decision(busy, null).detail).toContain('At most 12 inside')
   expect(decision(site(1, true), plan(null)).headline).toBe('No limits needed')
   expect(decision(site(1, true), plan(3e6)).headline).toBe('Trouble ahead')
 })

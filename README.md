@@ -142,8 +142,9 @@ the address for each copy of the site. The site may also be at an `https://` add
 and WebSockets pass through. It works with any language or framework,
 because it only sees requests go in and answers come out.
 
-For the first ten seconds and fifty answers it only watches. After that it limits
-what goes in when it foresees trouble. People who are turned away see a short page
+Planning starts after at least ten seconds and fifty completed requests. While
+learning, Foresight leaves traffic alone unless many visitors give up and the
+work is backing up. Then it applies a temporary limit. People who are turned away see a short page
 that tries again by itself, and programs get a `503` with `retry-after`.
 
 It protects a website only if you run it in front of that website.

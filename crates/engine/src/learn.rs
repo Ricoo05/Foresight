@@ -118,6 +118,20 @@ impl Learner {
         self.replicas = replicas.max(1);
     }
 
+    /// Completions in the most recent half-open two-second window.
+    /// Do not extrapolate from a partial first second.
+    pub(crate) fn recent_rate(&self) -> f64 {
+        let since = self.now.saturating_sub(2 * SECOND);
+        let completed: f64 = self
+            .slices
+            .iter()
+            .rev()
+            .take_while(|s| s.start >= since)
+            .map(|s| s.done)
+            .sum();
+        completed * SECOND as f64 / self.now.saturating_sub(since).max(SECOND) as f64
+    }
+
     /// Whether enough has been seen to say anything.
     pub fn ready(&self) -> bool {
         self.done >= 50

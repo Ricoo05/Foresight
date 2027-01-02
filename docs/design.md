@@ -71,8 +71,17 @@ Three choices matter:
 Answers that are still being sent after half a second, and event streams, stop counting
 as work, because their pace is the visitor's.
 
-Limits apply once 50 requests have finished over at least ten seconds. For
-learned services the fallback uses the median of up to 120 capacity estimates
+Planning starts once 50 requests have finished over at least ten seconds.
+While learning, Foresight checks every half second for a growing queue. It
+needs an estimate of patience and one of two signs of trouble. Either at
+least five abandoned requests make up half or more of the work inside, or
+at least five visitors and a quarter of the recent sample have given up
+while someone has waited half the estimated patience. The temporary limit allows
+half a patience interval of measured throughput, at least one request per
+replica, and a 20% retry budget. Four calm checks release the limit. If
+planning begins first, it considers the limit already in use.
+
+For learned services the fallback uses the median of up to 120 capacity estimates
 taken at least five seconds apart. A period with no recent completions adds
 no new estimate, so time spent idle cannot replace measurements with guesses.
 

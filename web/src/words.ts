@@ -44,8 +44,11 @@ export function decision(frame: Frame, plan: Plan | null): Decision {
   const policy = lane?.policy
   if (frame.site && lane && lane.up === 0)
     return { headline: 'Your website cannot be reached', detail: `Nothing accepts connections at ${frame.site.at.join(' or ')}. Foresight looks again every second.`, tone: 'fallback' }
-  if (frame.site && !frame.site.ready)
-    return { headline: 'Learning your website', detail: 'Every request goes straight through until at least 50 have been answered over 10 seconds.', tone: 'calm' }
+  if (frame.site && !frame.site.ready) {
+    if (policy && !isOpen(policy))
+      return { headline: 'Learning your website', detail: `The queue is backing up. Temporary limits apply. ${policyName(policy)}.`, tone: 'acting' }
+    return { headline: 'Learning your website', detail: 'Planning starts after 50 completed requests and at least 10 seconds. Traffic is unrestricted for now.', tone: 'calm' }
+  }
   if (frame.mode === 'fallback') {
     const why = {
       predictions_wrong: 'Its predictions missed too often, so Foresight stepped aside. It returns after six good ones in a row.',
