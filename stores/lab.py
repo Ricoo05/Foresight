@@ -148,3 +148,19 @@ def run(main):
         asyncio.run(main())
     except KeyboardInterrupt:
         raise SystemExit(130)
+
+
+def table(title, labels, rows):
+    """Show denominators and p99 together, even when there were no successes."""
+    lines = [f"## {title}", "", "| Case | Mode | All | " + " | ".join(labels) + " |",
+             "| --- | --- | --- |" + " --- |" * len(labels)]
+    for case, mode, total, groups in rows:
+        cells = [case, mode]
+        for cell in [total, *groups]:
+            if cell["visitors"]:
+                cells.append(f'{cell["on_time"]}/{cell["visitors"]} ({cell["pct"]:.1f}%) · '
+                             f'{cell["p99_ms"]:.1f} ms')
+            else:
+                cells.append("—")
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"

@@ -10,7 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "stores"))
 from lab import (ROOT, SEEDS, Budget, Children, at, build, check_ports, http,
-                 measuring, now, run, stats, wait_for)
+                 measuring, now, run, stats, table, wait_for)
 
 BIN = HERE / "target/release/region-router"
 ROUTER = 25130
@@ -95,6 +95,15 @@ def summary(rows):
                                          for i in range(END)])
 
 
+def report(combined):
+    rows = [(window, mode, data[window]["total"], [data[window][site] for site in SITES])
+            for window in ["full", "outage", "recovery"] for mode, data in combined.items()]
+    return ("# Simulated regions on one computer\n\n"
+            "Each cell gives on-time answers / visitors, then p99 time to answer or give up. "
+            "Columns group visitors by home. See the [method](../README.md).\n\n"
+            + table("Site A stops at 11 seconds and returns at 18", SITES, rows))
+
+
 async def main():
     build(ROOT, "-p", "foresight")
     build(HERE)
@@ -112,6 +121,7 @@ async def main():
                 print(json.dumps(record), file=file, flush=True)
                 print(record["outage"], record["outcomes"], flush=True)
     combined = {mode: summary(rows) for mode, rows in modes.items()}
+    (out / "README.md").write_text(report(combined))
     (out / "summary.json").write_text(json.dumps(combined, indent=2) + "\n")
 
 

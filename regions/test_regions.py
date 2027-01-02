@@ -24,3 +24,8 @@ class Regions(unittest.TestCase):
             return 200, b"wrong"
         with patch.object(compare, "http", wrong), self.assertRaises(ValueError):
             asyncio.run(compare.visit(0, "B", "id", compare.now(), compare.Budget(1)))
+
+    def test_report_keeps_the_outage_separate(self):
+        text = compare.report({"instant": compare.summary([])})
+        self.assertIn("outage | instant", text)
+        self.assertIn("recovery | instant", text)

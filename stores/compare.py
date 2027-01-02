@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from cluster import Cluster, KEYS, NODE, SHARDS, ready
 from lab import (ROOT, SEEDS, Budget, Children, at, build, http, measuring,
-                 now, run, stats, wait_for)
+                 now, run, stats, table, wait_for)
 from verify import require, verify
 
 CASES = ("day", "rush", "hot", "leader", "pause", "two")
@@ -109,6 +109,17 @@ def summary(rows):
     return dict(full=group(rows), event=group([r for r in rows if r["during"]]))
 
 
+def report(combined):
+    sections = ["# Store comparison", "Each cell gives on-time answers / visitors, then p99 time to answer or give up. "
+                "Both rushes include a 115 ms delay in one slot per shard. "
+                "See the [method](../README.md) and [audits](runs.jsonl)."]
+    for key, title in [("full", "All 17 seconds"), ("event", "Arrivals in seconds 11–15")]:
+        rows = [(r["case"], "Protected" if r["protected"] else "Direct",
+                 r[key]["total"], r[key]["shards"]) for r in combined]
+        sections.append(table(title, [f"S{s}" for s in SHARDS], rows))
+    return "\n\n".join(sections)
+
+
 async def main():
     build(ROOT, "-p", "foresight")
     build(HERE)
@@ -131,6 +142,7 @@ async def main():
                     both[protected].extend(rows)
             for mode, rows in both.items():
                 combined.append(dict(case=case, protected=mode, **summary(rows)))
+    (out / "README.md").write_text(report(combined))
     (out / "summary.json").write_text(json.dumps(combined, indent=2) + "\n")
 
 

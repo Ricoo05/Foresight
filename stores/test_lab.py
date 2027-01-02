@@ -68,3 +68,28 @@ class Checks(unittest.TestCase):
         self.assertTrue(row["ok"])
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
+
+    def test_interrupted_wait_never_removes_the_other_lock(self):
+        with TemporaryDirectory() as folder:
+            lock = Path(folder) / "lock"
+            lock.write_text("busy")
+            with patch("lab.time.sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                with measuring(lock):
+                    self.fail("entered occupied lab")
+            self.assertEqual(lock.read_text(), "busy")
+
+    def test_lost_confirmation_and_divergent_copy_fail_the_audit(self):
+        import verify
+        empty = ([], {}, {})
+        with patch.object(verify, "read", return_value=empty):
+            with self.assertRaisesRegex(ValueError, "lost or changed"):
+                verify.verify(Path("."), {}, {("x", "id"): (1, "v")})
+        with patch.object(verify, "read", side_effect=[empty, empty, ([], {"k": (1, "v")}, {})]):
+            with self.assertRaisesRegex(ValueError, "copies disagree"):
+                verify.verify(Path("."), {}, {})
+
+    def test_report_counts_every_visitor(self):
+        rows = [dict(shard=0, during=True, ok=False, ms=333)]
+        text = compare.report([dict(case="day", protected=True, **compare.summary(rows))])
+        self.assertIn("0/1 (0.0%) · 333.0 ms", text)
+        self.assertIn("—", text)
