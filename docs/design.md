@@ -25,7 +25,8 @@ Twice a second, beside the proxy and never in its way:
    the same random numbers, so differences between them come from the actions.
 4. **Choose** the action that loses the fewest requests, counting the price of
    extra replicas. A change must be clearly better. Limits are only relaxed after
-   four plans in a row agree.
+   four plans in a row agree, and a spare replica is kept for at least as long as a
+   new one would take to start.
 5. **Check** the last prediction against what happened. After 7 bad ones in 12,
    fixed limits take over until 6 in a row are right.
 

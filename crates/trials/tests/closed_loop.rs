@@ -222,13 +222,63 @@ fn check_also(
     assert_eq!(bad, 0, "{bad} of {} systems did badly", rows.len());
 }
 
+/// An outage may need several steps, each tighter than the last. What it should not need
+/// is letting go and taking hold again, over and over.
 #[test]
 fn an_outage_does_not_make_it_switch_back_and_forth() {
-    for scenario in scenarios() {
-        for seed in 1..=2 {
-            let score = run(&scenario, Protection::Foresight, seed, QUICK, None);
-            println!("{} {seed}: {} changes", scenario.name, score.policy_changes);
-            assert!(score.policy_changes <= 12, "{}: {score:?}", scenario.name);
+    const SEEDS: u64 = 10;
+    std::thread::scope(|scope| {
+        for scenario in scenarios() {
+            scope.spawn(move || {
+                let (mut turns, mut changes) = (0, 0);
+                for seed in 1..=SEEDS {
+                    let mut steps = Vec::new();
+                    let run = run(
+                        &scenario,
+                        Protection::Foresight,
+                        seed,
+                        QUICK,
+                        Some(&mut steps),
+                    );
+                    changes += u64::from(run.policy_changes);
+                    turns += turns_in(&steps);
+                }
+                let (name, troubles) = (scenario.name, troubles_in(&scenario));
+                println!("{name}: {changes} changes, {turns} turns in {SEEDS} runs");
+                // One turn to let go after each trouble, one to take hold of the next,
+                // and now and then one too many.
+                assert!(turns <= 2 * troubles * SEEDS, "{name}: {turns} turns");
+                assert!(changes <= 12 * SEEDS, "{name}: {changes} changes");
+            });
         }
-    }
+    });
+}
+
+/// How often tightening gave way to letting go, or the other way round.
+fn turns_in(steps: &[Step]) -> u64 {
+    let hold = |p: Policy| {
+        let limit = p.inflight_limit.unwrap_or(u32::MAX);
+        (p.extra_replicas, std::cmp::Reverse(limit))
+    };
+    let policies: Vec<Policy> = steps
+        .iter()
+        .filter_map(|s| Some(s.decision.as_ref()?.policy))
+        .collect();
+    let mut ways: Vec<std::cmp::Ordering> = policies
+        .windows(2)
+        .map(|p| hold(p[1]).cmp(&hold(p[0])))
+        .filter(|way| way.is_ne())
+        .collect();
+    ways.dedup();
+    ways.len().saturating_sub(1) as u64
+}
+
+fn troubles_in(scenario: &Scenario) -> u64 {
+    let normal = scenario.base.replicas;
+    let worse = |c: &&(u64, Change)| match c.1 {
+        Change::Load(x) | Change::Slowness(x) => x > 1.0,
+        Change::Replicas(n) => n < normal,
+        Change::Retries(_) => false,
+    };
+    scenario.script.iter().filter(worse).count() as u64
 }

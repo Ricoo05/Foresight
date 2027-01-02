@@ -64,6 +64,8 @@ pub struct Controller {
     active: Policy,
     mode: Mode,
     calm: u32,
+    /// When the first of those was made.
+    calm_since: Micros,
     promises: VecDeque<Promise>,
     checks: VecDeque<bool>,
     first_step: Option<Micros>,
@@ -84,6 +86,7 @@ impl Controller {
             active: Policy::default(),
             mode: Mode::Steering,
             calm: 0,
+            calm_since: 0,
             promises: VecDeque::new(),
             checks: VecDeque::new(),
             first_step: None,
@@ -217,7 +220,7 @@ impl Controller {
         self.seed = self.seed.wrapping_add(0x1000);
         let futures = explore(estimate, seen, &policies, &self.settings, self.seed);
         if self.mode == Mode::Steering && !clearing {
-            self.active = self.choose(&futures, estimate);
+            self.active = self.choose(now, &futures, estimate);
         }
         let active = policies
             .iter()
@@ -286,7 +289,7 @@ impl Controller {
         true
     }
 
-    fn choose(&mut self, futures: &[Future], estimate: &Estimate) -> Policy {
+    fn choose(&mut self, now: Micros, futures: &[Future], estimate: &Estimate) -> Policy {
         let current = futures
             .iter()
             .find(|f| f.policy == self.active)
@@ -311,8 +314,14 @@ impl Controller {
             self.calm = 0;
             return self.active;
         };
+        if self.calm == 0 {
+            self.calm_since = now;
+        }
         self.calm += 1;
-        if self.calm < CALM_PLANS {
+        // A replica let go too soon takes this long to come back.
+        let fewer = gentler.policy.extra_replicas < current.policy.extra_replicas;
+        let wait = if fewer { estimate.world.boot_time } else { 0 };
+        if self.calm < CALM_PLANS || now.saturating_sub(self.calm_since) < wait {
             return self.active;
         }
         self.calm = 0;
