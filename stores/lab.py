@@ -7,8 +7,9 @@ import socket
 import subprocess
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 LOCAL = "127.0.0.1"
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,21 +23,46 @@ def build(folder, *args):
 
 
 @contextmanager
-def measuring(path=LOCK):
+def measuring(path=LOCK, *, wait=True):
     while True:
         try:
             lock = path.open("x")
             break
         except FileExistsError:
+            if not wait:
+                yield False
+                return
             time.sleep(1)
     try:
         lock.write(str(os.getpid()))
         lock.flush()
-        yield
+        yield True
     finally:
         if path.exists() and os.path.samefile(path, lock.fileno()):
             path.unlink()
         lock.close()
+
+
+@asynccontextmanager
+async def measurement(path=LOCK):
+    # Leave the event loop free to handle Ctrl+C while another run owns the file.
+    while True:
+        with measuring(path, wait=False) as acquired:
+            if acquired:
+                yield
+                return
+        await asyncio.sleep(.25)
+
+
+@contextmanager
+def results(folder):
+    # Keep the previous run intact when a build, trial or audit fails.
+    folder.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=folder) as tmp:
+        staged = Path(tmp)
+        yield staged
+        for name in ("runs.jsonl", "summary.json", "README.md"):
+            (staged / name).replace(folder / name)
 
 
 class Children:
@@ -53,6 +79,10 @@ class Children:
                    "--listen", f"{LOCAL}:{port}", "--port", page)
 
     def stop(self, child):
+        self.check()
+        self._kill(child)
+
+    def _kill(self, child):
         child.kill()  # Also works while SIGSTOP is in effect.
         child.wait()
         self.running.remove(child)
@@ -64,7 +94,7 @@ class Children:
 
     def close(self):
         for child in list(self.running):
-            self.stop(child)
+            self._kill(child)
 
 
 def check_ports(ports, udp=()):

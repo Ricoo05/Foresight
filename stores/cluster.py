@@ -4,7 +4,7 @@ import signal
 from pathlib import Path
 
 from lab import LOCAL, ROOT, at, check_ports, http, now, wait_for
-from verify import require, shard, voters
+from verify import receipt_for, require, shard, voters
 
 BASE = 24100
 NODES = range(1, 6)
@@ -86,9 +86,9 @@ class Cluster:
             if status in (502, 503, 504):
                 return
             require(status == 200, f"initial put returned {status}")
-            reply = json.loads(data)
-            require(reply["value"] == uid, "wrong initial value")
-            return (key, uid), (reply["version"], uid)
+            receipt = receipt_for(data)
+            require(receipt[1] == uid, "wrong initial value")
+            return (key, uid), receipt
 
         return dict(await asyncio.gather(*(wait_for(lambda s=s: prime(s), self.children)
                                            for s in SHARDS)))

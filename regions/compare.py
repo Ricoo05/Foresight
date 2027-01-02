@@ -10,7 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "stores"))
 from lab import (ROOT, SEEDS, Budget, Children, at, build, check_ports, http,
-                 measuring, now, run, stats, table, wait_for)
+                 measurement, results, now, run, stats, table, wait_for)
 
 BIN = HERE / "target/release/region-router"
 ROUTER = 25130
@@ -33,7 +33,7 @@ async def visit(t, home, uid, origin, budget):
     await at(due)
     left = due + .5 - now()
     destination = None
-    code = "cap"
+    code = "deadline" if left <= 0 else "cap"
     if left > 0 and budget.admit(now()):
         try:
             async with asyncio.timeout(left):
@@ -53,33 +53,34 @@ async def visit(t, home, uid, origin, budget):
 
 
 async def trial(mode, plans):
-    with measuring(), closing(Children()) as children:
-        check_ports([25100 + offset + i for offset in [0, 10, 20] for i in range(3)] + [ROUTER])
-        sites = [children.start(BIN, i) for i in range(3)]
-        for i in range(3):
-            children.protect(25100+i, 25110+i, 25120+i)
-        children.start(BIN, mode)
+    async with measurement():
+        with closing(Children()) as children:
+            check_ports([25100 + offset + i for offset in [0, 10, 20] for i in range(3)] + [ROUTER])
+            sites = [children.start(BIN, i) for i in range(3)]
+            for i in range(3):
+                children.protect(25100+i, 25110+i, 25120+i)
+            children.start(BIN, mode)
 
-        async def ready():
-            return await http(ROUTER, "/health", "probe") == (200, b"ready")
+            async def ready():
+                return await http(ROUTER, "/health", "probe") == (200, b"ready")
 
-        await wait_for(ready, children)
-        origin = now()
-        budget = Budget(110)
+            await wait_for(ready, children)
+            origin = now()
+            budget = Budget(110)
 
-        async def outage():
-            await at(origin + FAIL)
-            children.stop(sites[0])
-            await at(origin + RESTORE)
-            children.start(BIN, 0)
+            async def outage():
+                await at(origin + FAIL)
+                children.stop(sites[0])
+                await at(origin + RESTORE)
+                children.start(BIN, 0)
 
-        async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(outage())
-            visitors = [tasks.create_task(visit(t, home, f"v{uid}", origin, budget))
-                        for uid, (t, home) in enumerate(plans)]
-        await wait_for(ready, children)
-        children.check()
-        return [v.result() for v in visitors], budget.peak
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(outage())
+                visitors = [tasks.create_task(visit(t, home, f"v{uid}", origin, budget))
+                            for uid, (t, home) in enumerate(plans)]
+            await wait_for(ready, children)
+            children.check()
+            return [v.result() for v in visitors], budget.peak
 
 
 def summary(rows):
@@ -90,7 +91,7 @@ def summary(rows):
     return dict(full=groups(rows), outage=groups([r for r in rows if FAIL <= r["second"] < RESTORE]),
                 recovery=groups([r for r in rows if r["second"] >= RESTORE]),
                 outcomes=dict(Counter(r["outcome"] for r in rows)),
-                served_from_a_by_second=[dict(Counter(r["destination"] or "miss" for r in rows
+                served_from_a_by_second=[dict(Counter(r["destination"] if r["ok"] else "miss" for r in rows
                                                        if r["home"] == "A" and r["second"] == i))
                                          for i in range(END)])
 
@@ -107,8 +108,11 @@ def report(combined):
 async def main():
     build(ROOT, "-p", "foresight")
     build(HERE)
-    out = HERE / "results"
-    out.mkdir(exist_ok=True)
+    with results(HERE / "results") as out:
+        await compare(out)
+
+
+async def compare(out):
     modes = {"instant": [], "gradual": []}
     with (out / "runs.jsonl").open("w") as file:
         for seed in SEEDS:

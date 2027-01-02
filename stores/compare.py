@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from cluster import Cluster, KEYS, NODE, SHARDS, ready
-from lab import (ROOT, SEEDS, Budget, Children, at, build, http, measuring,
+from lab import (ROOT, SEEDS, Budget, Children, at, build, http, measurement, results,
                  now, run, stats, table, wait_for)
 from verify import receipt_for, require, verify
 
@@ -86,27 +86,28 @@ async def visitor(plan, origin, front, budget, sent, confirmed, reads):
 async def trial(case, protected, plans):
     delay = SLOW if case in ("rush", "hot") else 0
     budget = Budget(100 if delay else 55)
-    with measuring(), TemporaryDirectory() as tmp:
-        with closing(Children()) as children:
-            cluster = Cluster(tmp, children)
-            confirmed = await cluster.boot(case, protected, delay)
-            sent = {pair: v for pair, (_, v) in confirmed.items()}
-            reads = []
-            await asyncio.sleep(1)
-            origin = now()
-            async with asyncio.TaskGroup() as tasks:
-                fault = tasks.create_task(cluster.fault(case, origin+START, origin+END))
-                visitors = [tasks.create_task(visitor(plan, origin, cluster.front, budget,
-                                                      sent, confirmed, reads)) for plan in plans]
-            await asyncio.sleep(1.6)  # Drain calls whose visitors left.
-            await wait_for(ready, children)
-            children.check()
-        check = verify(Path(tmp), sent, confirmed, reads)
-        rows = [task.result() for task in visitors]
-        info = dict(fault=fault.result(), audit=check, peak_attempts=budget.peak,
-                    outcomes=dict(Counter(code for r in rows for code in r["codes"])),
-                    retries=sum(len(r["codes"]) == 2 for r in rows))
-        return rows, info
+    async with measurement():
+        with TemporaryDirectory() as tmp:
+            with closing(Children()) as children:
+                cluster = Cluster(tmp, children)
+                confirmed = await cluster.boot(case, protected, delay)
+                sent = {pair: v for pair, (_, v) in confirmed.items()}
+                reads = []
+                await asyncio.sleep(1)
+                origin = now()
+                async with asyncio.TaskGroup() as tasks:
+                    fault = tasks.create_task(cluster.fault(case, origin+START, origin+END))
+                    visitors = [tasks.create_task(visitor(plan, origin, cluster.front, budget,
+                                                          sent, confirmed, reads)) for plan in plans]
+                await asyncio.sleep(1.6)  # Drain calls whose visitors left.
+                await wait_for(ready, children)
+                children.check()
+            check = verify(Path(tmp), sent, confirmed, reads)
+            rows = [task.result() for task in visitors]
+            info = dict(fault=fault.result(), audit=check, peak_attempts=budget.peak,
+                        outcomes=dict(Counter(code for r in rows for code in r["codes"])),
+                        retries=sum(len(r["codes"]) == 2 for r in rows))
+            return rows, info
 
 
 def summary(rows):
@@ -132,8 +133,11 @@ async def main():
     build(HERE)
     native = Path(os.environ.get("QUORUM_LAB", ROOT.parent / "quorum-lab")) / "native"
     build(native, "--target-dir", NODE.parents[1])
-    out = HERE / "results"
-    out.mkdir(exist_ok=True)
+    with results(HERE / "results") as out:
+        await compare(out)
+
+
+async def compare(out):
     combined = []
     with (out / "runs.jsonl").open("w") as file:
         for case in CASES:

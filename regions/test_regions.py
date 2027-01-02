@@ -29,3 +29,26 @@ class Regions(unittest.TestCase):
         text = compare.report({"instant": compare.summary([])})
         self.assertIn("outage | instant", text)
         self.assertIn("recovery | instant", text)
+
+    def test_late_start_is_not_a_rate_limit(self):
+        row = asyncio.run(compare.visit(0, "A", "v", compare.now()-1, compare.Budget(1)))
+        self.assertEqual(row["outcome"], "deadline")
+        self.assertFalse(row["ok"])
+
+    def test_late_reply_is_not_a_served_page(self):
+        row = dict(second=12, home="A", destination="B", ok=False, outcome="200", ms=501)
+        self.assertEqual(compare.summary([row])["served_from_a_by_second"][12], {"miss": 1})
+
+    def test_interrupted_run_preserves_previous_results(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "results").mkdir()
+            old = root / "results/runs.jsonl"
+            old.write_text("old")
+            with patch.object(compare, "HERE", root), patch.object(compare, "build"), \
+                    patch.object(compare, "trial", side_effect=RuntimeError("stop")):
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    asyncio.run(compare.main())
+            self.assertEqual(old.read_text(), "old")
