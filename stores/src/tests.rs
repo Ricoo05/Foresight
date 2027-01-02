@@ -31,7 +31,7 @@ fn writes_need_one_id_and_an_optional_number() {
         .unwrap()
         .into_parts()
         .0;
-    let data = command(&parts, b"x", 2).unwrap();
+    let (data, _) = command(&parts, b"x", 2).unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&data).unwrap(),
         json!({"op":"put","key":"order/1842","id":"1","value":"x","expected":0})
@@ -53,21 +53,22 @@ fn only_complete_replies_succeed() {
         ("ok", 502),
         ("other", 502),
     ] {
-        assert_eq!(code(json!({"status":s}).to_string().as_bytes(), None), n);
+        assert_eq!(code(json!({"status":s}).to_string().as_bytes(), None, 0), n);
     }
     let ok = br#"{"status":"ok","version":1,"value":"x"}"#;
-    assert_eq!(code(ok, Some(b"x")), 200);
-    assert_eq!(code(ok, Some(b"y")), 502);
+    assert_eq!(code(ok, Some(b"x"), 0), 200);
+    assert_eq!(code(ok, Some(b"y"), 0), 502);
     assert_eq!(
         code(
             br#"{"status":"ok","status":"ok","version":1,"value":"x"}"#,
-            None
+            None,
+            0
         ),
         502
     );
 }
 
-async fn pair() -> (TcpStream, TcpStream) {
+async fn request_gateway(request: &[u8]) -> (TcpStream, TcpListener) {
     let db = TcpListener::bind((LOCAL, 0)).await.unwrap();
     let http = TcpListener::bind((LOCAL, 0)).await.unwrap();
     let addr = http.local_addr().unwrap();
@@ -79,10 +80,12 @@ async fn pair() -> (TcpStream, TcpStream) {
     };
     tokio::spawn(gw.serve(http));
     let mut client = TcpStream::connect(addr).await.unwrap();
-    client
-        .write_all(b"GET /2/order/1842 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .unwrap();
+    client.write_all(request).await.unwrap();
+    (client, db)
+}
+
+async fn request_pair(request: &[u8]) -> (TcpStream, TcpStream) {
+    let (client, db) = request_gateway(request).await;
     let (mut store, _) = timeout(Duration::from_secs(2), db.accept())
         .await
         .unwrap()
@@ -90,6 +93,26 @@ async fn pair() -> (TcpStream, TcpStream) {
     let mut buf = [0; 128];
     assert!(store.read(&mut buf).await.unwrap() > 0);
     (client, store)
+}
+
+async fn pair() -> (TcpStream, TcpStream) {
+    request_pair(b"GET /2/order/1842 HTTP/1.1\r\nHost: localhost\r\n\r\n").await
+}
+
+#[tokio::test]
+async fn conditional_success_must_advance_the_version() {
+    let (client, mut store) = request_pair(
+        b"PUT /2/order/1842 HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: test\r\n\
+        X-Expected-Version: 2\r\nContent-Length: 1\r\n\r\nx",
+    )
+    .await;
+    store
+        .write_all(b"{\"status\":\"ok\",\"version\":2,\"value\":\"x\"}\n")
+        .await
+        .unwrap();
+    let mut data = String::new();
+    client.take(8192).read_to_string(&mut data).await.unwrap();
+    assert!(data.starts_with("HTTP/1.1 502"));
 }
 
 #[tokio::test]
@@ -164,4 +187,26 @@ async fn excess_clients_wait_outside_the_gateway() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn a_json_array_cannot_confirm_a_write() {
+    assert_eq!(code(br#"["ok",1,"x"]"#, Some(b"x"), 0), 502);
+}
+
+#[tokio::test]
+async fn never_drop_a_write_precondition_in_trailers() {
+    let (client, db) = request_gateway(
+        b"PUT /2/order/1842 HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: test\r\n\
+        Transfer-Encoding: chunked\r\nTrailer: X-Expected-Version\r\n\r\n\
+        1\r\nx\r\n0\r\nX-Expected-Version: 0\r\n\r\n",
+    )
+    .await;
+    let mut reply = String::new();
+    let mut reader = client.take(8192);
+    tokio::select! {
+        _ = db.accept() => panic!("unexpected database call"),
+        result = reader.read_to_string(&mut reply) => { result.unwrap(); }
+    }
+    assert!(reply.starts_with("HTTP/1.1 400"));
 }

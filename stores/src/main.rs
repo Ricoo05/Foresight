@@ -44,7 +44,7 @@ fn valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && !id.contains('\0')
 }
 
-fn command(req: &hyper::http::request::Parts, body: &[u8], lane: u32) -> Option<Vec<u8>> {
+fn command(req: &hyper::http::request::Parts, body: &[u8], lane: u32) -> Option<(Vec<u8>, u64)> {
     if req.uri.query().is_some() {
         return None;
     }
@@ -66,16 +66,19 @@ fn command(req: &hyper::http::request::Parts, body: &[u8], lane: u32) -> Option<
         _ => return None,
     };
     let mut versions = req.headers.get_all("x-expected-version").iter();
-    if let Some(header) = versions.next() {
+    let expected = if let Some(header) = versions.next() {
         let n = header.to_str().ok()?.parse::<u64>().ok()?;
         if req.method != Method::PUT || versions.next().is_some() || n > i64::MAX as u64 {
             return None;
         }
         msg["expected"] = n.into();
-    }
+        n
+    } else {
+        0
+    };
     let mut data = serde_json::to_vec(&msg).ok()?;
     data.push(b'\n');
-    (data.len() <= FRAME).then_some(data)
+    (data.len() <= FRAME).then_some((data, expected))
 }
 
 #[derive(Deserialize)]
@@ -86,12 +89,18 @@ struct Reply {
     value: Option<String>,
 }
 
-fn code(line: &[u8], put: Option<&[u8]>) -> u16 {
+fn code(line: &[u8], put: Option<&[u8]>, expected: u64) -> u16 {
+    // Struct deserialization also accepts positional arrays. Only an object is valid.
+    if !line.trim_ascii_start().starts_with(b"{") {
+        return 502;
+    }
     let Ok(reply) = serde_json::from_slice::<Reply>(line) else {
         return 502;
     };
     match reply.status.as_str() {
-        "ok" if reply.version.is_some_and(|n| n > 0 && n <= i64::MAX as u64)
+        "ok" if reply
+            .version
+            .is_some_and(|n| n > expected && n <= i64::MAX as u64)
             && reply.value.is_some_and(|v| {
                 v.len() <= 2048 && !v.contains('\0') && put.is_none_or(|body| body == v.as_bytes())
             }) =>
@@ -135,16 +144,26 @@ impl Gateway {
         let body = Limited::new(body, 2048)
             .collect()
             .await
-            .map_err(|_| 400u16)?
-            .to_bytes();
-        let data = command(&parts, &body, self.lane).ok_or(400u16)?;
+            .map_err(|_| 400u16)?;
+        if body
+            .trailers()
+            .is_some_and(|h| h.contains_key("x-expected-version") || h.contains_key("x-request-id"))
+        {
+            return Err(400);
+        }
+        let body = body.to_bytes();
+        let (data, expected) = command(&parts, &body, self.lane).ok_or(400u16)?;
         let _permit = self.slots.acquire().await.unwrap();
         if !self.delay.is_zero() {
             sleep(self.delay).await;
         }
         // The socket belongs to this future. Hyper drops it on disconnect.
         let line = exchange(self.port, &data).await?;
-        let status = code(&line, (parts.method == Method::PUT).then_some(&body));
+        let status = code(
+            &line,
+            (parts.method == Method::PUT).then_some(&body),
+            expected,
+        );
         if status == 502 {
             return Err(502);
         }
