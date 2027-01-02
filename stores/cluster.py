@@ -100,6 +100,10 @@ class Cluster:
         info = dict(nodes=self.victims)
         if scenario == "pause":
             n = self.victims[0]
+            sample = await call(n, op="status")
+            leader = next(g["leader"] for g in sample["shards"] if g["shard"] == 0)
+            require(leader in voters(0) and leader != n, "S0 victim no longer a known follower")
+            info["leader_before_pause"] = leader
             self.nodes[n].send_signal(signal.SIGSTOP)
             # No TCP calls to a stopped node. Measure progress on a surviving voter.
             other = next(i for i in voters(0) if i != n)

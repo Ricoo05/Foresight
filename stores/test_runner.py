@@ -106,3 +106,26 @@ lab.run(main)
                           compare.now() - 1, 1, lab.Budget(2), {}, {}, []))
         self.assertEqual(row["refused"], "deadline")
         self.assertFalse(row["ok"])
+
+    def test_pause_cannot_silently_become_another_leader_failure(self):
+        from unittest.mock import Mock
+        cluster = Cluster(".", lab.Children())
+        cluster.victims = [1]
+        cluster.nodes[1] = Mock()
+        for leader in (1, 0):
+            group = {"shard": 0, "leader": leader, "applied": 10}
+            with self.subTest(leader=leader), patch("cluster.call", return_value={"shards": [group]}):
+                with self.assertRaisesRegex(ValueError, "follower"):
+                    asyncio.run(cluster.fault("pause", 0, 0))
+                cluster.nodes[1].send_signal.assert_not_called()
+
+    def test_cargo_builds_the_executable_the_lab_runs(self):
+        with patch("lab.subprocess.run") as call, patch.dict("os.environ", CARGO_TARGET_DIR="elsewhere"):
+            for path, target in [(lab.ROOT, lab.ROOT / "target"),
+                                 (compare.HERE, compare.HERE / "target")]:
+                lab.build(path)
+                self.assertEqual(call.call_args.args[0][-2:], ["--target-dir", target])
+            lab.build(Path("native"), "--target-dir", compare.NODE.parents[1])
+            args = call.call_args.args[0]
+            self.assertEqual(args.count("--target-dir"), 1)
+            self.assertEqual(args[-1], compare.NODE.parents[1])

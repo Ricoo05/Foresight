@@ -19,6 +19,9 @@ now = time.monotonic
 
 
 def build(folder, *args):
+    # Run exactly the release binary we just built, even with a shared Cargo cache.
+    if "--target-dir" not in args:
+        args = (*args, "--target-dir", folder.resolve() / "target")
     subprocess.run(["cargo", "build", "--release", "--locked", *args], cwd=folder, check=True)
 
 
