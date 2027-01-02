@@ -298,7 +298,7 @@ impl Estimator {
             service_error,
         };
         let due = self.usual.back().is_none_or(|u| u.0 + 5 * SECOND <= now);
-        if measured && due && self.learner.as_ref().is_some_and(Learner::ready) {
+        if measured && replicas > 0 && due && self.learner.as_ref().is_some_and(Learner::ready) {
             push_limited(&mut self.usual, (now, estimate.world), 120);
         }
         estimate

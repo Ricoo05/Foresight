@@ -2,7 +2,7 @@
 
 use foresight_engine::draw::{Purpose, uniform};
 use foresight_engine::learn::{Ability, Learner};
-use foresight_engine::{MILLI, Micros, SECOND};
+use foresight_engine::{Estimator, MILLI, Micros, SECOND};
 use std::collections::VecDeque;
 
 /// A queue in front of some slots, written to be obviously right.
@@ -219,4 +219,28 @@ fn nothing_is_claimed_before_anything_is_known() {
     assert!(!quick.ready());
     quick.ability(11 * SECOND);
     assert!(quick.ready());
+}
+
+/// A website is restarted soon after Foresight has come to know it. Limits for an
+/// ordinary day must still be those of a site that is there.
+#[test]
+fn a_website_that_was_down_is_not_ordinary() {
+    let mut estimator = Estimator::learning(1);
+    let mut before = None;
+    for i in 0..400 {
+        let now = i * 50 * MILLI;
+        estimator.arrival(now);
+        estimator.entered(now);
+        estimator.left(now + 20 * MILLI, true);
+        if i % 10 == 9 {
+            estimator.estimate(now + 20 * MILLI, 1);
+            before = estimator.ordinary();
+        }
+    }
+    let before = before.expect("it is known by now");
+    for i in 40..100 {
+        estimator.estimate(i * SECOND / 2, 0);
+    }
+    let after = estimator.ordinary().expect("it is still known");
+    assert_eq!((before.replicas, after.replicas), (1, 1));
 }
