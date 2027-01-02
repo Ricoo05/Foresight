@@ -304,6 +304,8 @@ impl Proxy {
         let mut core = self.core();
         // Nothing will be heard of the cancelled ones again. The others end by themselves.
         core.let_go(now, id, u64::MAX, false);
+        // Removing the replica cuts the trial short. It tells us nothing.
+        core.notices.trial.take_if(|trial| trial.replica == id);
         core.replicas.retain(|r| r.id != id);
     }
 
@@ -1138,5 +1140,32 @@ mod tests {
         assert!(request_id(&headers(&[("x-request-id", "")])).is_none());
         assert!(request_id(&headers(&[("x-request-id", &"a".repeat(129))])).is_none());
         assert!(request_id(&headers(&[("x-request-id", "\u{e9}")])).is_none());
+    }
+
+    #[test]
+    fn a_trial_at_a_removed_replica_is_not_a_no() {
+        let proxy = Proxy::learning(1, Proxy::patience());
+        let id = proxy.add_replica("http://127.0.0.1:9".parse().unwrap(), false);
+        let enter = || proxy.start(None).ok().expect("no limits").key;
+        let inside: Vec<u64> = (0..2 * ENOUGH).map(|_| enter()).collect();
+        for _ in 0..8 {
+            proxy.finish(enter(), true, None);
+        }
+        for key in &inside[..ENOUGH] {
+            proxy.hang_up(*key);
+        }
+        assert!(proxy.core().notices.trial.is_some());
+        proxy.remove_replica(id);
+        // The other half can still finish after removal.
+        for key in &inside[ENOUGH..] {
+            proxy.finish(*key, true, None);
+        }
+        assert_eq!(proxy.inflight(), 0);
+        assert_eq!(proxy.counters().wasted, ENOUGH as u64);
+        // Long after the trial would have ended.
+        proxy.core().settle_the_trial(600 * SECOND);
+        let core = proxy.core();
+        assert!(core.notices.trial.is_none());
+        assert_eq!((core.notices.no, core.notices.rests_until), (0, 0));
     }
 }
