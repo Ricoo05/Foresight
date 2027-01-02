@@ -822,6 +822,7 @@ impl Core {
             || now < self.notices.rests_until
             || r.abandoned.len() < ENOUGH
             || r.finished.len() < 8
+            || r.finished.back().is_some_and(|t| t + SECOND < now)
         {
             return;
         }

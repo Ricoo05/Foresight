@@ -967,3 +967,25 @@ async fn cancelled_requests_do_not_wait_for_somebody_to_look() {
         settle(&s.proxy).await;
     }
 }
+
+/// Nothing happens for a while, and then everything stands still. The quiet time says
+/// nothing about the pace of the site.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_time_does_not_make_cancelled_requests_count_for_longer() {
+    let permits = Arc::new(Semaphore::new(0));
+    let (s, leaving, staying) = fill(&permits, true).await;
+    quick_answers(&s).await;
+    sleep(Duration::from_secs(4)).await;
+    for stream in leaving.into_iter().rev() {
+        leave(&s, stream).await;
+    }
+    permits.add_permits(100);
+    for mut stream in staying {
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    }
+    sleep(Duration::from_secs(1)).await;
+    s.proxy.look();
+    assert_eq!(s.proxy.inflight(), 0, "the site is idle");
+}
