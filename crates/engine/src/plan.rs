@@ -57,16 +57,16 @@ pub struct Future {
 pub fn candidates(world: &World, extra_now: u8, active: Policy, max_extra: u8) -> Vec<Policy> {
     let capacity = world.capacity(world.replicas.saturating_add(u32::from(extra_now)));
     let patience = world.client_timeout as f64 / SECOND as f64;
+    let slots = world
+        .replicas
+        .saturating_mul(world.slots_per_replica)
+        .max(1);
     // By Little's law this many requests inside means this share of a client's
     // patience is spent waiting. Steps of 25% stop the limit from twitching.
     let limit = |share: f64| {
         let steps =
             libm::round(libm::log(f64::max(capacity * patience * share, 1.0)) / libm::log(1.25));
-        let floor = world
-            .replicas
-            .saturating_mul(world.slots_per_replica)
-            .max(1);
-        Some((libm::pow(1.25, steps) as u32).max(floor))
+        Some((libm::pow(1.25, steps) as u32).max(slots))
     };
     let (loose, tight) = (limit(0.6), limit(0.3));
     let p = |retry_percent, inflight_limit, extra_replicas| Policy {
@@ -84,6 +84,14 @@ pub fn candidates(world: &World, extra_now: u8, active: Policy, max_extra: u8) -
         p(Some(10), loose, 0),
         p(Some(10), tight, 0),
     ];
+    // When clients wait for little longer than the work takes, the tight limit is down to
+    // the slots, and each slot stands idle until its next client comes. Letting one more
+    // wait for each may be better or worse, depending on the service.
+    let waiting = Some(slots.saturating_mul(2));
+    if tight == Some(slots) && waiting != loose {
+        list.push(p(None, waiting, 0));
+        list.push(p(Some(10), waiting, 0));
+    }
     if max_extra > 0 {
         // A replica takes seconds to start, so it always comes with limits that
         // protect the system until then. They cost nothing if they are not hit.

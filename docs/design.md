@@ -31,7 +31,9 @@ Twice a second, beside the proxy and never in its way:
    fixed limits take over until 6 in a row are right.
 
 The actions are combinations of a retry budget, a limit on requests inside the
-service, and one extra replica.
+service, and one extra replica. When clients wait for little longer than the work takes,
+the tight limit is down to one request per slot, and a slot stands idle until its next
+client comes. Then a limit of two per slot is tried as well.
 
 ## The parts
 
