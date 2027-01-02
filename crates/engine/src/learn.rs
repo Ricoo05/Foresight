@@ -28,6 +28,11 @@ const CHANGE_SCALE: f64 = 2.0;
 /// Sizes this close to the best one are still believable. At 4, one quiet service in
 /// a thousand was underrated by bad luck. At 8, a service with one slot was overrated.
 const BELIEVABLE: f64 = 6.0;
+/// Refusals that must be seen before a service is taken to be full at some point.
+const REFUSALS: usize = 30;
+/// And how many requests may have been taken in with even more inside. Each new refusal makes up
+/// for a tenth of them, so this allows one for about every seven refusals.
+const REGARDLESS: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug)]
 struct Slice {
@@ -74,6 +79,10 @@ pub struct Learner {
     /// The most requests inside one replica, slowly forgotten.
     peak: f64,
     step: usize,
+    /// How many others were inside the replica at each of the last refusals.
+    refused: VecDeque<u32>,
+    /// Requests taken in although more were inside, slowly forgotten.
+    regardless: f64,
 }
 
 impl Default for Learner {
@@ -89,6 +98,8 @@ impl Default for Learner {
             recent: [(0.0, 0.0); STEPS],
             peak: 0.0,
             step: 0,
+            refused: VecDeque::new(),
+            regardless: 0.0,
         }
     }
 }
@@ -111,6 +122,44 @@ impl Learner {
             self.slices.back_mut().expect("never empty").done += 1.0;
             self.done += 1;
         }
+    }
+
+    /// The service turned a request away at once, with so many others inside that replica.
+    pub fn turned_away(&mut self, inside: u32) {
+        self.refused.push_back(inside);
+        if self.refused.len() > 50 {
+            self.refused.pop_front();
+        }
+        self.regardless *= 0.9;
+    }
+
+    /// The service took a request in, with so many others inside that replica.
+    pub fn taken_in(&mut self, inside: u32) {
+        if self.fewest_refused().is_none_or(|full| inside <= full) {
+            return;
+        }
+        // So those refusals had another reason, or the service has changed.
+        self.regardless += 1.0;
+        if self.regardless > REGARDLESS {
+            self.refused.clear();
+            self.regardless = 0.0;
+        }
+    }
+
+    /// Nearly the fewest that were inside at a refusal. Most counts are too high, as
+    /// others that were turned away may not have heard of it yet.
+    fn fewest_refused(&self) -> Option<u32> {
+        let mut inside: Vec<u32> = self.refused.iter().copied().collect();
+        inside.sort_unstable();
+        inside.get(inside.len() / 10).copied()
+    }
+
+    /// How many requests one replica holds, waiting ones included, before it turns the
+    /// next one away. Nothing if it has not been seen to do so.
+    pub fn room(&self) -> Option<u32> {
+        // One that refuses while it is empty has another reason.
+        self.fewest_refused()
+            .filter(|&full| full > 0 && self.refused.len() >= REFUSALS)
     }
 
     pub fn set_replicas(&mut self, now: Micros, replicas: u32) {

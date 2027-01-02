@@ -72,6 +72,13 @@ Three choices matter:
 Answers that are still being sent after half a second, and event streams, stop counting
 as work, because their pace is the visitor's.
 
+Some sites hold only so many visitors and turn the next one away at once, with 429 or 503.
+They cannot fill up, and a limit in front of them only leaves them idle. So Foresight notes
+how many were inside at each such answer. After 30 of them it believes that the site is
+full at nearly the lowest of these counts. Most counts are too high, because others that
+were turned away are still on their way out. A site that takes in more than that after all,
+or refuses while it is empty, has another reason to say no, and is not believed to be full.
+
 Planning starts once 50 requests have finished over at least ten seconds.
 While learning, Foresight checks every half second for a growing queue. It
 needs an estimate of patience and one of two signs of trouble. Either at

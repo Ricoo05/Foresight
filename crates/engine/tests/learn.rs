@@ -244,3 +244,55 @@ fn a_website_that_was_down_is_not_ordinary() {
     let after = estimator.ordinary().expect("it is still known");
     assert_eq!((before.replicas, after.replicas), (1, 1));
 }
+
+/// How many requests are inside, wandering around some level.
+fn level(seed: u64, i: u64, usual: u32) -> u32 {
+    let wave = uniform(seed, Purpose::Service, i, 0) + uniform(seed, Purpose::Service, i, 1);
+    (f64::from(usual) * wave) as u32
+}
+
+#[test]
+fn a_service_that_turns_visitors_away_when_full_shows_how_much_it_holds() {
+    for holds in [1, 3, 10, 200] {
+        let mut learner = Learner::default();
+        for i in 0..500 {
+            let inside = level(1, i, holds).min(holds);
+            if inside == holds {
+                // Some who were turned away just before still seem to be inside.
+                let leaving = uniform(2, Purpose::Service, i, 0) * 3.0;
+                learner.turned_away(inside + leaving as u32);
+            } else {
+                learner.taken_in(inside);
+            }
+        }
+        assert_eq!(learner.room(), Some(holds));
+        // A single count may be wrong. Several mean that it holds more now.
+        learner.taken_in(holds + 1);
+        assert_eq!(learner.room(), Some(holds));
+        for _ in 0..3 {
+            learner.taken_in(holds + 1);
+        }
+        assert_eq!(learner.room(), None);
+    }
+}
+
+/// A limit per visitor or a fault in the site has nothing to do with how full it is.
+#[test]
+fn errors_at_random_do_not_look_like_a_full_service() {
+    for usual in [1, 3, 10, 100] {
+        for share in [0.02, 0.1, 0.3, 0.5] {
+            let (mut learner, mut fooled) = (Learner::default(), 0);
+            for i in 0..20_000 {
+                let inside = level(2, i, usual);
+                if uniform(3, Purpose::Service, i, 0) < share {
+                    learner.turned_away(inside);
+                } else {
+                    learner.taken_in(inside);
+                }
+                fooled += u32::from(learner.room().is_some());
+            }
+            println!("{usual} inside, {share} fail: fooled {fooled} times in 20000");
+            assert!(fooled < 200, "{usual} inside, {share} fail: {fooled}");
+        }
+    }
+}

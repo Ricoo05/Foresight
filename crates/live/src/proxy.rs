@@ -85,6 +85,8 @@ struct Active {
     /// When the service began to answer, and the time it says it took.
     answering: Option<(Micros, Option<Micros>)>,
     replica: u32,
+    /// How many others were inside that replica when it came.
+    met: u32,
     /// Sent to a replica with a free slot, so its time holds no queueing.
     unqueued: bool,
     id: Option<Box<str>>,
@@ -523,6 +525,7 @@ impl Proxy {
                 | StatusCode::SERVICE_UNAVAILABLE
                 | StatusCode::GATEWAY_TIMEOUT
         );
+        self.note_room(key, status);
         if is_event_stream(response.headers()) {
             // It stays open for as long as the visitor likes.
             self.finish(key, ok, took);
@@ -613,6 +616,7 @@ impl Proxy {
             Some(slots) => replica.inside.len() < slots as usize,
             None => has_room,
         };
+        let met = replica.inside.len() as u32;
         replica.inside.insert(key);
         let (replica, site) = (replica.id, replica.site.clone());
         core.active.insert(
@@ -623,12 +627,30 @@ impl Proxy {
                 waiting: true,
                 answering: None,
                 replica,
+                met,
                 unqueued,
                 id,
                 work: None,
             },
         );
         Ok(Ticket { key, site })
+    }
+
+    /// Whether the service had room for this request tells how much it holds.
+    fn note_room(&self, key: u64, status: StatusCode) {
+        let now = self.now();
+        let mut core = self.core();
+        let Some((met, since)) = core.active.get(&key).map(|a| (a.met, a.since)) else {
+            return;
+        };
+        match status {
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                core.estimator.turned_away(met, now.saturating_sub(since))
+            }
+            // Something behind the service failed, which says nothing about it.
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {}
+            _ => core.estimator.taken_in(met),
+        }
     }
 
     /// The answer has begun to arrive.
@@ -1166,7 +1188,7 @@ mod tests {
     fn a_trial_at_a_removed_replica_is_not_a_no() {
         let proxy = Proxy::learning(1, Proxy::patience());
         let id = proxy.add_replica("http://127.0.0.1:9".parse().unwrap(), false);
-        let enter = || proxy.start(None).ok().expect("no limits").key;
+        let enter = || proxy.start(None).expect("no limits").key;
         let inside: Vec<u64> = (0..2 * ENOUGH).map(|_| enter()).collect();
         for _ in 0..8 {
             proxy.finish(enter(), true, None);

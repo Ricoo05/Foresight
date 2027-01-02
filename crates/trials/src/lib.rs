@@ -190,6 +190,8 @@ pub fn run(
                     estimator.entered(at);
                 }
                 Event::Left { done } => estimator.left(at, done),
+                Event::TakenIn { inside } => estimator.taken_in(inside),
+                Event::TurnedAway { inside } => estimator.turned_away(inside, 0),
                 // Only a service that reports its own times reveals this one.
                 Event::Served { took } if !unaided => estimator.served(at, took),
                 Event::Served { .. } => {}

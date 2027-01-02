@@ -28,6 +28,8 @@ pub struct Estimator {
     /// gave up (true) or got its answer (false).
     waits: VecDeque<(Micros, Micros, bool)>,
     client_timeout: Micros,
+    /// The work in one request by the latest estimate.
+    work: Micros,
     /// What clients did after a failure: the wait before a retry, or nothing.
     outcomes: VecDeque<(Micros, Option<Micros>)>,
     /// Retry numbers seen, kept as (when, number) with larger numbers in front.
@@ -48,6 +50,7 @@ impl Estimator {
             service: VecDeque::new(),
             waits: VecDeque::new(),
             client_timeout: prior.client_timeout,
+            work: prior.service_mean,
             outcomes: VecDeque::new(),
             highest: VecDeque::new(),
             learner: None,
@@ -97,6 +100,21 @@ impl Estimator {
     pub fn left(&mut self, now: Micros, done: bool) {
         if let Some(l) = &mut self.learner {
             l.left(now, done);
+        }
+    }
+
+    /// The service said that it was busy, after this long and with so many others inside
+    /// that replica. If it said so at once, it may have been full.
+    pub fn turned_away(&mut self, inside: u32, waited: Micros) {
+        if let Some(l) = self.learner.as_mut().filter(|_| waited * 2 < self.work) {
+            l.turned_away(inside);
+        }
+    }
+
+    /// The service worked on a request that met so many others inside that replica.
+    pub fn taken_in(&mut self, inside: u32) {
+        if let Some(l) = &mut self.learner {
+            l.taken_in(inside);
         }
     }
 
@@ -257,6 +275,7 @@ impl Estimator {
         let (arrival_rate, arrival_error) = self.arrival_rate(now);
         let (mut service_mean, cv, mut service_error) = self.service_time(now);
         let mut slots_per_replica = self.prior.slots_per_replica;
+        let mut queue_per_replica = self.prior.queue_per_replica;
         let mut measured = false;
         if let Some(l) = &mut self.learner {
             l.set_replicas(now, replicas);
@@ -272,6 +291,11 @@ impl Estimator {
                 service_error = 0.5;
             }
         }
+        if let Some(room) = self.learner.as_ref().and_then(Learner::room) {
+            slots_per_replica = slots_per_replica.min(room);
+            queue_per_replica = room - slots_per_replica;
+        }
+        self.work = service_mean;
         let retried: Vec<Micros> = self.outcomes.iter().filter_map(|o| o.1).collect();
         // Four imaginary clients who behave as assumed keep early guesses sane.
         let chance = (retried.len() as f64 + 4.0 * self.prior.retry_chance)
@@ -285,6 +309,7 @@ impl Estimator {
             world: World {
                 arrival_rate,
                 slots_per_replica,
+                queue_per_replica,
                 service_mean,
                 spread: Spread::LogNormal(cv),
                 replicas,

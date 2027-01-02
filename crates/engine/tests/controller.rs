@@ -182,7 +182,10 @@ fn estimator_recovers_the_real_settings() {
             match event {
                 Event::Arrival => e.arrival(at),
                 Event::Served { took } => e.served(at, took),
-                Event::Entered | Event::Left { .. } => {}
+                Event::Entered
+                | Event::Left { .. }
+                | Event::TakenIn { .. }
+                | Event::TurnedAway { .. } => {}
                 Event::Answered { waited } => e.answered(at, waited),
                 Event::HungUp { waited } => e.hung_up(at, waited),
                 Event::Retried { attempt, wait } => e.retried(at, attempt, wait),

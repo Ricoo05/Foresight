@@ -52,6 +52,9 @@ BUGS = [
     ("learn.rs", "self.done >= 50", "self.done >= 5", "too eager to plan"),
     ("learn.rs", ">= 10 * SECOND", ">= SECOND", "plans before the first ten seconds are over"),
     ("learn.rs", "if miss.abs() > 3.0 {", "if false {", "a sudden slowdown shows late"),
+    ("learn.rs", "inside.get(inside.len() / 10)", "inside.get(inside.len() / 2)", "those leaving a full site seem to fit into it"),
+    ("learn.rs", "if self.regardless > REGARDLESS {", "if false {", "a site stays full for good"),
+    ("learn.rs", ".filter(|&full| full > 0 &&", ".filter(|_|", "a faulty site seems full"),
     ("draw.rs", "u64::from(attempt) << 48", "0", "retries repeat the first attempt's luck"),
 ]
 # Bugs around the engine, each with the test that should notice it. Those tests use real

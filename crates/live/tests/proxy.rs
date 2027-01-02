@@ -989,3 +989,47 @@ async fn a_quiet_time_does_not_make_cancelled_requests_count_for_longer() {
     s.proxy.look();
     assert_eq!(s.proxy.inflight(), 0, "the site is idle");
 }
+
+/// Some sites serve only so many at a time and answer everybody else at once with 503.
+/// Such a site cannot fill up with waiting visitors, and the planner has to know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_that_turns_visitors_away_when_full_is_recognised() {
+    let busy = Arc::new(AtomicU32::new(0));
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let site = origin(&door.local_addr().to_string());
+    let handle = move |_: Visit| {
+        let busy = busy.clone();
+        async move {
+            let mut answer = Response::new(Empty::new().map_err(Into::into).boxed_unsync());
+            if busy.fetch_add(1, Relaxed) < 3 {
+                sleep(Duration::from_millis(100)).await;
+            } else {
+                *answer.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            busy.fetch_sub(1, Relaxed);
+            answer
+        }
+    };
+    tokio::spawn(door.serve(handle, watch::channel(false).1));
+    let proxy = Proxy::learning(1, Proxy::patience());
+    proxy.add_replica(site, false);
+    let door = Door::open("127.0.0.1:0", None).await.unwrap();
+    let address = door.local_addr().to_string();
+    let (_stop, stopping) = watch::channel(false);
+    tokio::spawn(proxy.clone().serve(door, stopping));
+    let mut visitors = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let address = address.clone();
+        visitors.spawn(async move {
+            loop {
+                raw(&address, &get("/", "")).await;
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    until("it is known what the site holds", || {
+        let world = proxy.look().estimate.world;
+        world.slots_per_replica + world.queue_per_replica == 3
+    })
+    .await;
+}

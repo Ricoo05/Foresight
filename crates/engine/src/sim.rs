@@ -163,6 +163,14 @@ pub enum Event {
     Arrival,
     /// The backend took a request in.
     Entered,
+    /// It had room for that request, with so many others inside one replica.
+    TakenIn {
+        inside: u32,
+    },
+    /// It was full and turned the request away at once.
+    TurnedAway {
+        inside: u32,
+    },
     /// The backend is no longer working on a request.
     Left {
         done: bool,
@@ -606,6 +614,7 @@ impl Sim {
             return self.client_failed(id, number);
         }
         self.totals.admitted += 1;
+        let inside = inflight / self.live_replicas().max(1);
         let has_slot = self.serving.len() < self.slots();
         let room = self
             .live_replicas()
@@ -613,6 +622,12 @@ impl Sim {
         if !has_slot && self.queued() >= room {
             self.totals.refused_by_backend += 1;
             self.bucket.refused += 1;
+            self.notice(Event::Entered);
+            self.notice(Event::Left { done: false });
+            // With no replica up, there is nothing that could be full.
+            if self.live_replicas() > 0 {
+                self.notice(Event::TurnedAway { inside });
+            }
             return self.client_failed(id, number);
         }
         let index = self.store(Attempt {
@@ -629,6 +644,7 @@ impl Sim {
             .push_back((self.now + self.world.client_timeout, index));
         self.queue.push_back(index);
         self.notice(Event::Entered);
+        self.notice(Event::TakenIn { inside });
         self.fill_slots();
     }
 
