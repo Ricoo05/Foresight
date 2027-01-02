@@ -6,7 +6,8 @@ Rust 1.90+ and Python 3.11+. The command builds release binaries, starts
 three copies of a sample shop, puts one Foresight in front of each, waits
 for the router to see three healthy sites and runs both policies. It uses
 the same measurement lock and cleanup code as the store trials. Ctrl+C
-stops the children. No database is required.
+stops the children. Failed trials preserve the last complete comparison.
+No database is required.
 
 The router accepts GET /a, /b and /c on port 25130. The path names the
 visitor's home. Sites listen on 25100–25102, proxies on 25110–25112 and
@@ -14,14 +15,15 @@ their pages on 25120–25122. Each site has four slots taking 110 ms per
 page. The router adds a return delay of 6 ms at home, 38 ms between A
 and B, 50 ms between B and C and 76 ms between A and C.
 
-Both policies probe each site's /health through its proxy every 250 ms
-with a 180 ms timeout. Instant routing sends everyone to the nearest
+Both policies probe each site's /health through its proxy with a 180 ms
+timeout, then wait 250 ms before the next probe. Instant routing sends everyone to the nearest
 healthy site. Gradual routing raises the number of displaced visitors each
 survivor can take from zero to 12/s over four seconds. It tries destinations
 in order of distance. It sends extra work only if fewer than four calls
 are active and fewer than 34 calls arrived there in the last second.
 Without space it returns 503. A returning site takes traffic back over
-four seconds. A fully recovered site accepts its own local demand normally.
+four seconds, only while workers are free. A brief outage keeps its original
+transfer ramp even as the site recovers. A fully recovered site accepts its own local demand normally.
 These limits come from the sample site's known workers and delay.
 
 ## Reading the results
